@@ -9,10 +9,12 @@ use serde::Serialize;
 use wd_core::detect::{detect_wd_drives, DetectedDrive};
 use wd_core::format_size;
 use wd_core::ipc::{
-    probe_drive, set_drive_password, unlock_drive, ErrorKind, HelperError, ProbeResult,
+    change_drive_password, probe_drive, set_drive_password, unlock_drive, ErrorKind, HelperError,
+    ProbeResult,
 };
 use wd_core::protocol::{
-    normalize_and_validate_hint, SecurityStatus, SetPasswordOutcome, UnlockOutcome,
+    normalize_and_validate_hint, ChangePasswordOutcome, HintUpdate, SecurityStatus,
+    SetPasswordOutcome, UnlockOutcome,
 };
 use wd_core::sg::validate_sg_path;
 use zeroize::{Zeroize, Zeroizing};
@@ -78,6 +80,7 @@ pub fn run_cli(args: &[String]) -> ExitCode {
         "status" => cmd_status(&args[1..]),
         "unlock" => cmd_unlock(&args[1..]),
         "set-password" => cmd_set_password(&args[1..]),
+        "change-password" => cmd_change_password(&args[1..]),
         "rescan" => cmd_rescan(&args[1..]),
         _ => ExitCode::from(2),
     }
@@ -466,7 +469,7 @@ fn cmd_set_password(args: &[String]) -> ExitCode {
                 }
                 SecurityStatus::Unlocked => {
                     eprintln!(
-                        "Error: Drive {} already has a password lock configured.",
+                        "Error: Drive {} already has a password lock configured. Use 'wd-unlocker change-password' instead.",
                         target.sg_device
                     );
                     return ExitCode::FAILURE;
@@ -565,6 +568,221 @@ fn cmd_set_password(args: &[String]) -> ExitCode {
             println!(
                 "Hardware password lock enabled. The drive remains accessible for this session and will require your password the next time it is reconnected."
             );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            print_helper_error(&err);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn cmd_change_password(args: &[String]) -> ExitCode {
+    let mut device_arg: Option<String> = None;
+    let mut hint_arg: Option<String> = None;
+    let mut clear_hint = false;
+    let mut passwords_stdin = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-d" | "--device" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("--device requires a path argument (e.g. /dev/sda or /dev/sg0)");
+                    return ExitCode::from(2);
+                }
+                device_arg = Some(args[i].clone());
+            }
+            "--hint" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("--hint requires a text argument");
+                    return ExitCode::from(2);
+                }
+                hint_arg = Some(args[i].clone());
+            }
+            "--clear-hint" => clear_hint = true,
+            "--passwords-stdin" => passwords_stdin = true,
+            "-h" | "--help" => {
+                println!(
+                    "Usage: wd-unlocker change-password [-d|--device <PATH>] [--hint <TEXT> | --clear-hint] [--passwords-stdin]"
+                );
+                println!(
+                    "       When --passwords-stdin is used, pass current password on line 1 and new password on line 2."
+                );
+                return ExitCode::SUCCESS;
+            }
+            other => {
+                eprintln!("Unknown option for 'change-password': {other}");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+
+    if hint_arg.is_some() && clear_hint {
+        eprintln!("Error: --hint and --clear-hint cannot be used together.");
+        return ExitCode::from(2);
+    }
+
+    let mut hint_update = if clear_hint {
+        HintUpdate::Clear
+    } else if let Some(ref raw) = hint_arg {
+        match normalize_and_validate_hint(Some(raw)) {
+            Ok(Some(valid)) => HintUpdate::Set(valid),
+            Ok(None) => HintUpdate::Clear,
+            Err(err) => {
+                eprintln!("Error: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        HintUpdate::Keep
+    };
+
+    let target = match resolve_target(device_arg.as_deref(), false) {
+        Ok(t) => t,
+        Err(msg) => {
+            eprintln!("Error: {msg}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if !passwords_stdin {
+        match probe_drive(&target.sg_device) {
+            Ok(probe) => match probe.status {
+                SecurityStatus::Unlocked => {
+                    if probe.cipher.password_block_len().is_none() {
+                        eprintln!("Error: Unsupported cipher: {}", probe.cipher);
+                        return ExitCode::FAILURE;
+                    }
+                    if let Some(hint) = probe.hint {
+                        println!("Current password hint: {hint}");
+                    }
+                }
+                SecurityStatus::NoLock => {
+                    eprintln!(
+                        "Error: Drive {} has no password lock configured. Use 'wd-unlocker set-password' to set one.",
+                        target.sg_device
+                    );
+                    return ExitCode::FAILURE;
+                }
+                SecurityStatus::Locked => {
+                    eprintln!(
+                        "Error: Drive {} is currently locked. Unlock it first with 'wd-unlocker unlock', then run 'wd-unlocker change-password'.",
+                        target.sg_device
+                    );
+                    return ExitCode::FAILURE;
+                }
+                SecurityStatus::LockedUnlockBlocked => {
+                    eprintln!(
+                        "Error: Too many failed attempts; unlock is blocked until the drive is unplugged and reconnected."
+                    );
+                    return ExitCode::FAILURE;
+                }
+                other => {
+                    eprintln!("Error: Unexpected drive security status: {other}");
+                    return ExitCode::FAILURE;
+                }
+            },
+            Err(err)
+                if matches!(
+                    err.kind,
+                    ErrorKind::PermissionDeniedOpen
+                        | ErrorKind::PermissionDeniedRawIo
+                        | ErrorKind::HelperNotFound
+                        | ErrorKind::DeviceNotFound
+                        | ErrorKind::InvalidDevice
+                ) =>
+            {
+                print_helper_error(&err);
+                return ExitCode::FAILURE;
+            }
+            Err(_) => {}
+        }
+    }
+
+    let (current_password, new_password) = if passwords_stdin {
+        let stdin = io::stdin();
+        let mut locked = stdin.lock();
+        match read_two_passwords_from_reader(&mut locked) {
+            Ok(pair) => pair,
+            Err(e) => {
+                eprintln!("Error reading passwords from stdin: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        let cur = match prompt_password_hidden("Enter current WD disk password: ") {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("Error reading current password: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if cur.is_empty() {
+            eprintln!("Error: Current password cannot be empty.");
+            return ExitCode::FAILURE;
+        }
+        let first = match prompt_password_hidden("Enter new WD disk password: ") {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("Error reading new password: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if first.is_empty() {
+            eprintln!("Error: New password cannot be empty.");
+            return ExitCode::FAILURE;
+        }
+        let confirm = match prompt_password_hidden("Confirm new WD disk password: ") {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("Error reading password confirmation: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if *first != *confirm {
+            eprintln!("Error: Passwords do not match.");
+            return ExitCode::FAILURE;
+        }
+        if hint_arg.is_none() && !clear_hint {
+            match prompt_line_visible(
+                "New password hint (press Enter to keep current; use --clear-hint to remove): ",
+            ) {
+                Ok(raw_hint) => match normalize_and_validate_hint(Some(&raw_hint)) {
+                    Ok(Some(valid)) => hint_update = HintUpdate::Set(valid),
+                    Ok(None) => hint_update = HintUpdate::Keep,
+                    Err(err) => {
+                        eprintln!("Error: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                Err(e) => {
+                    eprintln!("Error reading password hint: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        (cur, first)
+    };
+
+    if current_password.is_empty() {
+        eprintln!("Error: Current password cannot be empty.");
+        return ExitCode::FAILURE;
+    }
+    if new_password.is_empty() {
+        eprintln!("Error: New password cannot be empty.");
+        return ExitCode::FAILURE;
+    }
+
+    match change_drive_password(&target.sg_device, current_password, new_password, hint_update) {
+        Ok(ChangePasswordOutcome { hint_warning }) => {
+            println!("Hardware password changed successfully.");
+            if let Some(warn) = hint_warning {
+                eprintln!("Warning: {warn}");
+            }
             ExitCode::SUCCESS
         }
         Err(err) => {
@@ -744,7 +962,7 @@ fn drive_target(drive: &DetectedDrive) -> Result<TargetDevice, String> {
     })
 }
 
-fn read_line_zeroized<R: Read>(reader: &mut R) -> io::Result<Zeroizing<String>> {
+fn read_line_zeroized<R: Read>(reader: &mut R, label: &str) -> io::Result<Zeroizing<String>> {
     let mut bytes = Zeroizing::new(Vec::with_capacity(256));
     let mut b = [0u8; 1];
     loop {
@@ -757,7 +975,7 @@ fn read_line_zeroized<R: Read>(reader: &mut R) -> io::Result<Zeroizing<String>> 
                 if bytes.len() >= MAX_PASSWORD_STDIN_BYTES {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        "password exceeds maximum allowed length",
+                        format!("{label} exceeds maximum allowed length"),
                     ));
                 }
                 bytes.push(b[0]);
@@ -772,9 +990,34 @@ fn read_line_zeroized<R: Read>(reader: &mut R) -> io::Result<Zeroizing<String>> 
     let s = String::from_utf8(std::mem::take(&mut *bytes)).map_err(|e| {
         let mut bad = e.into_bytes();
         bad.zeroize();
-        io::Error::new(io::ErrorKind::InvalidData, "password is not valid UTF-8")
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{label} is not valid UTF-8"),
+        )
     })?;
     Ok(Zeroizing::new(s))
+}
+
+fn read_two_passwords_from_reader<R: Read>(
+    reader: &mut R,
+) -> io::Result<(Zeroizing<String>, Zeroizing<String>)> {
+    let cur = read_line_zeroized(reader, "current password")?;
+    let new_pw = read_line_zeroized(reader, "new password")?;
+    let mut extra = Zeroizing::new([0u8; 1]);
+    loop {
+        match reader.read(&mut *extra) {
+            Ok(0) => break,
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unexpected extra input on stdin (expected exactly two lines: current password and new password; embedded newlines are not supported)",
+                ));
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok((cur, new_pw))
 }
 
 fn read_password_from_stdin() -> io::Result<Zeroizing<String>> {
@@ -861,7 +1104,7 @@ fn prompt_password_hidden(prompt: &str) -> io::Result<Zeroizing<String>> {
             return Err(io::Error::last_os_error());
         }
 
-        let pw_res = read_line_zeroized(tty);
+        let pw_res = read_line_zeroized(tty, "password");
         drop(guard);
         let _ = tty.write_all(b"\n");
         let _ = tty.flush();
@@ -871,19 +1114,19 @@ fn prompt_password_hidden(prompt: &str) -> io::Result<Zeroizing<String>> {
     // Fallback if /dev/tty is unavailable.
     let stdin = io::stdin();
     let mut locked = stdin.lock();
-    read_line_zeroized(&mut locked)
+    read_line_zeroized(&mut locked, "password")
 }
 
 fn prompt_line_visible(prompt: &str) -> io::Result<String> {
     if let Ok(mut tty) = OpenOptions::new().read(true).write(true).open("/dev/tty") {
         tty.write_all(prompt.as_bytes())?;
         tty.flush()?;
-        let line = read_line_zeroized(&mut tty)?;
+        let line = read_line_zeroized(&mut tty, "hint")?;
         return Ok(line.as_str().to_string());
     }
     let stdin = io::stdin();
     let mut locked = stdin.lock();
-    let line = read_line_zeroized(&mut locked)?;
+    let line = read_line_zeroized(&mut locked, "hint")?;
     Ok(line.as_str().to_string())
 }
 
@@ -904,5 +1147,35 @@ fn print_helper_error(err: &HelperError) {
             eprintln!("Hint: Run ./install.sh once to install wd-unlocker-helper.");
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn read_two_passwords_accepts_lf_and_crlf_and_rejects_extra_lines() {
+        let mut lf = Cursor::new(b"old-pass\nnew-pass\n".as_slice());
+        let (old, new) = read_two_passwords_from_reader(&mut lf).unwrap();
+        assert_eq!(old.as_str(), "old-pass");
+        assert_eq!(new.as_str(), "new-pass");
+
+        let mut crlf_no_trailing = Cursor::new(b"old-pass\r\nnew-pass".as_slice());
+        let (old2, new2) = read_two_passwords_from_reader(&mut crlf_no_trailing).unwrap();
+        assert_eq!(old2.as_str(), "old-pass");
+        assert_eq!(new2.as_str(), "new-pass");
+
+        let mut one_line = Cursor::new(b"only-old\n".as_slice());
+        let (old3, new3) = read_two_passwords_from_reader(&mut one_line).unwrap();
+        assert_eq!(old3.as_str(), "only-old");
+        assert!(new3.is_empty());
+
+        let mut three_lines = Cursor::new(b"old\nnew\nextra\n".as_slice());
+        assert!(read_two_passwords_from_reader(&mut three_lines).is_err());
+
+        let mut trailing_blank = Cursor::new(b"old\nnew\n\n".as_slice());
+        assert!(read_two_passwords_from_reader(&mut trailing_blank).is_err());
     }
 }

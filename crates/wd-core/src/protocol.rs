@@ -13,6 +13,7 @@ pub const DEFAULT_HASH_ITERATIONS: u32 = 1000;
 pub const DEFAULT_SALT: &str = "WDC.";
 pub const MAX_SALT_UTF16_UNITS: usize = 4;
 pub const MAX_HINT_UTF16_UNITS: usize = 101;
+const PASS_FLAG_CHANGE: u8 = 0x00;
 const PASS_FLAG_OLD_DEFAULT: u8 = 0x01;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,6 +133,19 @@ pub enum SetPasswordOutcome {
     PasswordSet,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", content = "value", rename_all = "snake_case")]
+pub enum HintUpdate {
+    Keep,
+    Set(String),
+    Clear,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangePasswordOutcome {
+    pub hint_warning: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScsiSense {
     pub sense_key: u8,
@@ -209,8 +223,11 @@ pub enum ProtocolError {
     #[error("Password hint cannot contain NUL characters")]
     InvalidHint,
 
-    #[error("Drive already has a password lock configured")]
+    #[error("Drive already has a password lock configured; use change-password instead")]
     PasswordAlreadySet,
+
+    #[error("Drive has no password lock configured; use set-password instead")]
+    NoPasswordSet,
 
     #[error("Drive must be unlocked before modifying password settings")]
     DriveMustBeUnlocked,
@@ -495,28 +512,7 @@ pub fn unlock<T: ScsiTransport>(
     match transport.scsi_write(&cdb, &payload) {
         Ok(()) => Ok(UnlockOutcome::Unlocked),
         Err(ProtocolError::ScsiCheckCondition { status, sense }) => {
-            // Do not misclassify device-not-ready (0x02), hardware error (0x04),
-            // or Unit Attention (0x06) as a wrong password.
-            let is_transport_or_hw = matches!(
-                sense,
-                Some(ScsiSense {
-                    sense_key: 0x02 | 0x04 | 0x06,
-                    ..
-                })
-            );
-            if is_transport_or_hw {
-                return Err(ProtocolError::ScsiCheckCondition { status, sense });
-            }
-            // Diagnose whether the password was simply wrong or triggered the 5-attempt lockout.
-            if let Ok(after) = get_encryption_status(transport) {
-                match after.security_status {
-                    SecurityStatus::LockedUnlockBlocked => Err(ProtocolError::UnlockBlocked),
-                    SecurityStatus::Locked => Err(ProtocolError::WrongPassword { sense }),
-                    _ => Err(ProtocolError::ScsiCheckCondition { status, sense }),
-                }
-            } else {
-                Err(ProtocolError::ScsiCheckCondition { status, sense })
-            }
+            Err(diagnose_auth_failure(transport, SecurityStatus::Locked, status, sense))
         }
         Err(e) => Err(e),
     }
@@ -642,6 +638,115 @@ pub fn set_password<T: ScsiTransport>(
     let new_hash = derive_password_hash(new_password, iterations, &salt_utf16);
     send_change_passphrase(transport, pwblen, PASS_FLAG_OLD_DEFAULT, None, Some(&new_hash))?;
     Ok(SetPasswordOutcome::PasswordSet)
+}
+
+pub(crate) fn diagnose_auth_failure<T: ScsiTransport>(
+    transport: &mut T,
+    expected_unchanged_status: SecurityStatus,
+    status: u8,
+    sense: Option<ScsiSense>,
+) -> ProtocolError {
+    // Do not misclassify Not Ready (0x02), Medium Error (0x03), Hardware Error (0x04),
+    // Unit Attention (0x06), or Aborted Command (0x0B) as a wrong password.
+    let is_transport_or_hw = matches!(
+        sense,
+        Some(ScsiSense {
+            sense_key: 0x02 | 0x03 | 0x04 | 0x06 | 0x0B,
+            ..
+        })
+    );
+    if is_transport_or_hw {
+        return ProtocolError::ScsiCheckCondition { status, sense };
+    }
+    if let Ok(after) = get_encryption_status(transport) {
+        if after.security_status == SecurityStatus::LockedUnlockBlocked {
+            return ProtocolError::UnlockBlocked;
+        }
+        if after.security_status == expected_unchanged_status {
+            return ProtocolError::WrongPassword { sense };
+        }
+    }
+    ProtocolError::ScsiCheckCondition { status, sense }
+}
+
+pub fn change_password<T: ScsiTransport>(
+    transport: &mut T,
+    current_password: &str,
+    new_password: &str,
+    hint_update: &HintUpdate,
+) -> Result<ChangePasswordOutcome, ProtocolError> {
+    if current_password.is_empty() || new_password.is_empty() {
+        return Err(ProtocolError::PasswordEmpty);
+    }
+    let target_hint: Option<Option<String>> = match hint_update {
+        HintUpdate::Keep => None,
+        HintUpdate::Clear => Some(None),
+        HintUpdate::Set(raw) => Some(normalize_and_validate_hint(Some(raw))?),
+    };
+
+    let status = get_encryption_status(transport)?;
+    match status.security_status {
+        SecurityStatus::Unlocked => {}
+        SecurityStatus::NoLock => return Err(ProtocolError::NoPasswordSet),
+        SecurityStatus::Locked => return Err(ProtocolError::DriveMustBeUnlocked),
+        SecurityStatus::LockedUnlockBlocked => return Err(ProtocolError::UnlockBlocked),
+        other => return Err(ProtocolError::UnexpectedStatus(other)),
+    }
+
+    let pwblen = status
+        .cipher_id
+        .password_block_len()
+        .ok_or(ProtocolError::UnsupportedCipher(status.cipher_id))?;
+
+    let raw_hsb1 = read_hsb1_raw(transport)?;
+    let hsb1 = parse_hsb1(&raw_hsb1)?;
+
+    let old_hash = derive_password_hash(current_password, hsb1.iterations, &hsb1.salt_utf16);
+    let new_hash = derive_password_hash(new_password, hsb1.iterations, &hsb1.salt_utf16);
+
+    let send_res = send_change_passphrase(
+        transport,
+        pwblen,
+        PASS_FLAG_CHANGE,
+        Some(&old_hash),
+        Some(&new_hash),
+    );
+    drop(old_hash);
+    drop(new_hash);
+    if let Err(err) = send_res {
+        return Err(match err {
+            ProtocolError::ScsiCheckCondition { status, sense } => {
+                diagnose_auth_failure(transport, SecurityStatus::Unlocked, status, sense)
+            }
+            other => other,
+        });
+    }
+
+    let mut hint_warning = None;
+    if let Some(desired_hint) = target_hint {
+        match encode_hsb1_sector(
+            Some(&raw_hsb1),
+            hsb1.iterations,
+            &hsb1.salt_utf16,
+            desired_hint.as_deref(),
+        ) {
+            Ok(updated) if updated != raw_hsb1 => {
+                if let Err(err) = write_hsb1_raw(transport, &updated) {
+                    hint_warning = Some(format!(
+                        "Password was changed, but updating the hint failed: {err}"
+                    ));
+                }
+            }
+            Ok(_) => {}
+            Err(err) => {
+                hint_warning = Some(format!(
+                    "Password was changed, but encoding the updated hint failed: {err}"
+                ));
+            }
+        }
+    }
+
+    Ok(ChangePasswordOutcome { hint_warning })
 }
 
 pub fn probe<T: ScsiTransport>(
@@ -1236,5 +1341,294 @@ mod tests {
             Err(ProtocolError::UnsupportedCipher(CipherId::Unknown(0xFF)))
         ));
         bad_cipher.assert_exhausted();
+    }
+
+    #[test]
+    fn change_password_256bit_keep_hint_sends_only_c1_e2() {
+        let hsb1 = build_valid_hsb1(1000, "WDC.", Some("existing hint"));
+        let salt: Vec<u16> = "WDC.".encode_utf16().collect();
+        let expected_old = derive_password_hash("hello", 1000, &salt);
+        let expected_new = derive_password_hash("new-secret-42", 1000, &salt);
+
+        let mut mock = MockTransport::new(vec![
+            MockStep::Read {
+                expected_opcode: 0xC0,
+                response: Ok(build_status_bytes(0x02, 0x28)),
+            },
+            MockStep::Read {
+                expected_opcode: 0xD8,
+                response: Ok(hsb1.to_vec()),
+            },
+            MockStep::Write {
+                expected_cdb: vec![0xC1, 0xE2, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 72, 0x00],
+                expected_len: 72,
+                response: Ok(()),
+            },
+        ]);
+
+        let outcome =
+            change_password(&mut mock, "hello", "new-secret-42", &HintUpdate::Keep).unwrap();
+        assert_eq!(outcome, ChangePasswordOutcome { hint_warning: None });
+        mock.assert_exhausted();
+
+        assert_eq!(mock.written_payloads.len(), 1);
+        let c1e2 = &mock.written_payloads[0];
+        assert_eq!(&c1e2[0..8], &[0x45, 0, 0, 0x00, 0, 0, 0, 32]);
+        assert_eq!(&c1e2[8..40], &expected_old[..]);
+        assert_eq!(&c1e2[40..72], &expected_new[..]);
+    }
+
+    #[test]
+    fn change_password_128bit_uses_40_byte_payload_matching_cdb() {
+        let hsb1 = build_valid_hsb1(1000, "WDC.", None);
+        let salt: Vec<u16> = "WDC.".encode_utf16().collect();
+        let expected_old = derive_password_hash("oldpw", 1000, &salt);
+        let expected_new = derive_password_hash("newpw", 1000, &salt);
+
+        let mut mock = MockTransport::new(vec![
+            MockStep::Read {
+                expected_opcode: 0xC0,
+                response: Ok(build_status_bytes(0x02, 0x18)),
+            },
+            MockStep::Read {
+                expected_opcode: 0xD8,
+                response: Ok(hsb1.to_vec()),
+            },
+            MockStep::Write {
+                expected_cdb: vec![0xC1, 0xE2, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 40, 0x00],
+                expected_len: 40,
+                response: Ok(()),
+            },
+        ]);
+
+        let outcome = change_password(&mut mock, "oldpw", "newpw", &HintUpdate::Keep).unwrap();
+        assert_eq!(outcome, ChangePasswordOutcome { hint_warning: None });
+        mock.assert_exhausted();
+
+        let c1e2 = &mock.written_payloads[0];
+        assert_eq!(&c1e2[0..8], &[0x45, 0, 0, 0x00, 0, 0, 0, 16]);
+        assert_eq!(&c1e2[8..24], &expected_old[..16]);
+        assert_eq!(&c1e2[24..40], &expected_new[..16]);
+    }
+
+    #[test]
+    fn change_password_updates_and_clears_hint_only_after_c1_e2_succeeds() {
+        let mut base = build_valid_hsb1(2000, "TEST", Some("old hint"));
+        base[4..8].copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
+        let sum = base[..511].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+        base[511] = 0u8.wrapping_sub(sum);
+
+        let salt: Vec<u16> = "TEST".encode_utf16().collect();
+        let expected_set =
+            encode_hsb1_sector(Some(&base), 2000, &salt, Some("updated hint")).unwrap();
+
+        let mut mock_set = MockTransport::new(vec![
+            MockStep::Read {
+                expected_opcode: 0xC0,
+                response: Ok(build_status_bytes(0x02, 0x30)),
+            },
+            MockStep::Read {
+                expected_opcode: 0xD8,
+                response: Ok(base.to_vec()),
+            },
+            MockStep::Write {
+                expected_cdb: vec![0xC1, 0xE2, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 72, 0x00],
+                expected_len: 72,
+                response: Ok(()),
+            },
+            MockStep::Write {
+                expected_cdb: vec![0xDA, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00],
+                expected_len: BLOCK_SIZE,
+                response: Ok(()),
+            },
+        ]);
+        let res_set = change_password(
+            &mut mock_set,
+            "old",
+            "new",
+            &HintUpdate::Set("updated hint".to_string()),
+        )
+        .unwrap();
+        assert_eq!(res_set.hint_warning, None);
+        mock_set.assert_exhausted();
+        assert_eq!(mock_set.written_payloads[1], expected_set.to_vec());
+        assert_eq!(&mock_set.written_payloads[1][4..8], &[0xAA, 0xBB, 0xCC, 0xDD]);
+
+        // Clear hint when 0xDA fails after 0xC1 0xE2 succeeded -> Ok with hint_warning
+        let mut mock_warn = MockTransport::new(vec![
+            MockStep::Read {
+                expected_opcode: 0xC0,
+                response: Ok(build_status_bytes(0x02, 0x30)),
+            },
+            MockStep::Read {
+                expected_opcode: 0xD8,
+                response: Ok(base.to_vec()),
+            },
+            MockStep::Write {
+                expected_cdb: vec![0xC1, 0xE2, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 72, 0x00],
+                expected_len: 72,
+                response: Ok(()),
+            },
+            MockStep::Write {
+                expected_cdb: vec![0xDA, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00],
+                expected_len: BLOCK_SIZE,
+                response: Err(ProtocolError::ScsiCheckCondition {
+                    status: 0x02,
+                    sense: None,
+                }),
+            },
+        ]);
+        let res_warn = change_password(&mut mock_warn, "old", "new", &HintUpdate::Clear).unwrap();
+        assert!(res_warn.hint_warning.is_some());
+        mock_warn.assert_exhausted();
+    }
+
+    #[test]
+    fn change_password_wrong_current_password_and_lockout_leave_hsb1_untouched() {
+        let hsb1 = build_valid_hsb1(1000, "WDC.", Some("original"));
+        let auth_sense = Some(ScsiSense {
+            sense_key: 0x05,
+            asc: 0x74,
+            ascq: 0x40,
+        });
+
+        let mut mock_wrong = MockTransport::new(vec![
+            MockStep::Read {
+                expected_opcode: 0xC0,
+                response: Ok(build_status_bytes(0x02, 0x28)),
+            },
+            MockStep::Read {
+                expected_opcode: 0xD8,
+                response: Ok(hsb1.to_vec()),
+            },
+            MockStep::Write {
+                expected_cdb: vec![0xC1, 0xE2, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 72, 0x00],
+                expected_len: 72,
+                response: Err(ProtocolError::ScsiCheckCondition {
+                    status: 0x02,
+                    sense: auth_sense,
+                }),
+            },
+            MockStep::Read {
+                expected_opcode: 0xC0,
+                response: Ok(build_status_bytes(0x02, 0x28)),
+            },
+        ]);
+        let err = change_password(
+            &mut mock_wrong,
+            "wrong",
+            "new",
+            &HintUpdate::Set("should not write".to_string()),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ProtocolError::WrongPassword { .. }));
+        mock_wrong.assert_exhausted();
+
+        // Fifth wrong attempt triggers LockedUnlockBlocked (0x06)
+        let mut mock_blocked = MockTransport::new(vec![
+            MockStep::Read {
+                expected_opcode: 0xC0,
+                response: Ok(build_status_bytes(0x02, 0x28)),
+            },
+            MockStep::Read {
+                expected_opcode: 0xD8,
+                response: Ok(hsb1.to_vec()),
+            },
+            MockStep::Write {
+                expected_cdb: vec![0xC1, 0xE2, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 72, 0x00],
+                expected_len: 72,
+                response: Err(ProtocolError::ScsiCheckCondition {
+                    status: 0x02,
+                    sense: auth_sense,
+                }),
+            },
+            MockStep::Read {
+                expected_opcode: 0xC0,
+                response: Ok(build_status_bytes(0x06, 0x28)),
+            },
+        ]);
+        let err2 = change_password(&mut mock_blocked, "wrong5", "new", &HintUpdate::Clear)
+            .unwrap_err();
+        assert!(matches!(err2, ProtocolError::UnlockBlocked));
+        mock_blocked.assert_exhausted();
+
+        // Aborted Command (0x0B) or Medium Error (0x03) must NOT be misclassified as WrongPassword
+        for sense_key in [0x03u8, 0x0Bu8] {
+            let mut mock_hw = MockTransport::new(vec![
+                MockStep::Read {
+                    expected_opcode: 0xC0,
+                    response: Ok(build_status_bytes(0x02, 0x28)),
+                },
+                MockStep::Read {
+                    expected_opcode: 0xD8,
+                    response: Ok(hsb1.to_vec()),
+                },
+                MockStep::Write {
+                    expected_cdb: vec![0xC1, 0xE2, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 72, 0x00],
+                    expected_len: 72,
+                    response: Err(ProtocolError::ScsiCheckCondition {
+                        status: 0x02,
+                        sense: Some(ScsiSense {
+                            sense_key,
+                            asc: 0x00,
+                            ascq: 0x00,
+                        }),
+                    }),
+                },
+            ]);
+            let err_hw = change_password(&mut mock_hw, "old", "new", &HintUpdate::Keep).unwrap_err();
+            assert!(matches!(err_hw, ProtocolError::ScsiCheckCondition { .. }));
+            mock_hw.assert_exhausted();
+        }
+    }
+
+    #[test]
+    fn change_password_rejects_empty_passwords_invalid_hint_and_invalid_states() {
+        let mut empty_mock = MockTransport::new(vec![]);
+        assert!(matches!(
+            change_password(&mut empty_mock, "", "new", &HintUpdate::Keep),
+            Err(ProtocolError::PasswordEmpty)
+        ));
+        assert!(matches!(
+            change_password(&mut empty_mock, "old", "", &HintUpdate::Keep),
+            Err(ProtocolError::PasswordEmpty)
+        ));
+        assert!(matches!(
+            change_password(
+                &mut empty_mock,
+                "old",
+                "new",
+                &HintUpdate::Set("bad\0hint".to_string()),
+            ),
+            Err(ProtocolError::InvalidHint)
+        ));
+        assert!(matches!(
+            change_password(
+                &mut empty_mock,
+                "old",
+                "new",
+                &HintUpdate::Set("x".repeat(MAX_HINT_UTF16_UNITS + 1)),
+            ),
+            Err(ProtocolError::HintTooLong)
+        ));
+
+        for (status_byte, expected) in [
+            (0x00u8, "no_pw"),
+            (0x01u8, "must_unlock"),
+            (0x06u8, "blocked"),
+        ] {
+            let mut mock = MockTransport::new(vec![MockStep::Read {
+                expected_opcode: 0xC0,
+                response: Ok(build_status_bytes(status_byte, 0x28)),
+            }]);
+            let err = change_password(&mut mock, "old", "new", &HintUpdate::Keep).unwrap_err();
+            match expected {
+                "no_pw" => assert!(matches!(err, ProtocolError::NoPasswordSet)),
+                "must_unlock" => assert!(matches!(err, ProtocolError::DriveMustBeUnlocked)),
+                "blocked" => assert!(matches!(err, ProtocolError::UnlockBlocked)),
+                _ => unreachable!(),
+            }
+            mock.assert_exhausted();
+        }
     }
 }
