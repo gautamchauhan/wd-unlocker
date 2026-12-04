@@ -1254,6 +1254,7 @@ impl WdUnlockerApp {
                             };
                             self.status_banner = Some((StatusTone::Error, msg));
                             if should_refresh {
+                                self.close_panel(ctx);
                                 self.start_refresh(ctx, false);
                             }
                         }
@@ -1321,6 +1322,7 @@ impl WdUnlockerApp {
                             };
                             self.status_banner = Some((StatusTone::Error, msg));
                             if should_refresh {
+                                self.close_panel(ctx);
                                 self.start_refresh(ctx, false);
                             }
                         }
@@ -1591,7 +1593,7 @@ fn paint_eye_button(
     color: Color32,
     hover_bg: Color32,
 ) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
     if resp.hovered() {
         ui.painter()
             .rect_filled(rect, CornerRadius::same(6), hover_bg);
@@ -2375,7 +2377,7 @@ impl eframe::App for WdUnlockerApp {
                                 );
                             });
                     }
-                    body_ui.add_space(12.0);
+                    body_ui.add_space(8.0);
                 } else {
                 // === Hero Hardware Card ===
                 let drive_visual = match self.selected_drive() {
@@ -2618,14 +2620,16 @@ impl eframe::App for WdUnlockerApp {
                         );
                         body_ui.add_space(12.0);
 
+                        let hint_has_nul = self.hint_input.contains('\0');
                         let hint_utf16_len = self.hint_input.trim().encode_utf16().count();
                         let hint_too_long = hint_utf16_len > MAX_HINT_UTF16_UNITS;
+                        let hint_invalid = hint_has_nul || hint_too_long;
                         let passwords_mismatch = !self.confirm_password.is_empty()
                             && *self.new_password != *self.confirm_password;
                         let can_submit = !self.busy
                             && !self.new_password.is_empty()
                             && *self.new_password == *self.confirm_password
-                            && !hint_too_long;
+                            && !hint_invalid;
 
                         // New Password
                         body_ui.label(
@@ -2786,7 +2790,18 @@ impl eframe::App for WdUnlockerApp {
                                     .font(bold_font(12.0))
                                     .color(palette.text_secondary),
                             );
-                            if hint_too_long {
+                            if hint_has_nul {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new("Invalid character")
+                                                .font(bold_font(11.0))
+                                                .color(palette.error),
+                                        );
+                                    },
+                                );
+                            } else if hint_too_long {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
@@ -2804,7 +2819,7 @@ impl eframe::App for WdUnlockerApp {
                         body_ui.add_space(4.0);
                         let hint_id = egui::Id::new(HINT_INPUT_ID_KEY);
                         let hint_focus = ctx.memory(|m| m.has_focus(hint_id));
-                        let hint_border = if hint_too_long {
+                        let hint_border = if hint_invalid {
                             palette.error
                         } else if hint_focus {
                             palette.input_focus
@@ -2814,7 +2829,7 @@ impl eframe::App for WdUnlockerApp {
                         egui::Frame::NONE
                             .fill(palette.input_bg)
                             .stroke(Stroke::new(
-                                if hint_focus || hint_too_long {
+                                if hint_focus || hint_invalid {
                                     1.6_f32
                                 } else {
                                     1.0_f32
@@ -2896,7 +2911,7 @@ impl eframe::App for WdUnlockerApp {
                                 .font(bold_font(14.5))
                                 .color(palette.text_primary),
                         );
-                        body_ui.add_space(7.0);
+                        body_ui.add_space(5.0);
 
                         let hint_has_nul = self.hint_input.contains('\0');
                         let hint_utf16_len = self.hint_input.trim().encode_utf16().count();
@@ -2916,7 +2931,7 @@ impl eframe::App for WdUnlockerApp {
                                 .font(bold_font(11.5))
                                 .color(palette.text_secondary),
                         );
-                        body_ui.add_space(3.0);
+                        body_ui.add_space(2.0);
                         let cur_pw_id = egui::Id::new(CURRENT_PW_INPUT_ID_KEY);
                         let cur_pw_focus = ctx.memory(|m| m.has_focus(cur_pw_id));
                         egui::Frame::NONE
@@ -2930,14 +2945,14 @@ impl eframe::App for WdUnlockerApp {
                                 },
                             ))
                             .corner_radius(CornerRadius::same(8))
-                            .inner_margin(egui::Margin::symmetric(12, 5))
+                            .inner_margin(egui::Margin::symmetric(12, 4))
                             .show(&mut body_ui, |ui| {
                                 let row_w = ui.available_width();
                                 ui.allocate_ui_with_layout(
-                                    Vec2::new(row_w, 22.0),
+                                    Vec2::new(row_w, 24.0),
                                     egui::Layout::left_to_right(egui::Align::Center),
                                     |ui| {
-                                        let edit_w = (ui.available_width() - 34.0).max(120.0);
+                                        let edit_w = (ui.available_width() - 32.0).max(120.0);
                                         let resp = ui.add(
                                             egui::TextEdit::singleline(&mut *self.current_password)
                                                 .id(cur_pw_id)
@@ -2986,7 +3001,7 @@ impl eframe::App for WdUnlockerApp {
                                 );
                             });
 
-                        body_ui.add_space(7.0);
+                        body_ui.add_space(5.0);
 
                         // New Password
                         body_ui.label(
@@ -2994,7 +3009,7 @@ impl eframe::App for WdUnlockerApp {
                                 .font(bold_font(11.5))
                                 .color(palette.text_secondary),
                         );
-                        body_ui.add_space(3.0);
+                        body_ui.add_space(2.0);
                         let new_pw_id = egui::Id::new(NEW_PW_INPUT_ID_KEY);
                         let new_pw_focus = ctx.memory(|m| m.has_focus(new_pw_id));
                         egui::Frame::NONE
@@ -3008,11 +3023,11 @@ impl eframe::App for WdUnlockerApp {
                                 },
                             ))
                             .corner_radius(CornerRadius::same(8))
-                            .inner_margin(egui::Margin::symmetric(12, 5))
+                            .inner_margin(egui::Margin::symmetric(12, 4))
                             .show(&mut body_ui, |ui| {
                                 let row_w = ui.available_width();
                                 ui.allocate_ui_with_layout(
-                                    Vec2::new(row_w, 22.0),
+                                    Vec2::new(row_w, 24.0),
                                     egui::Layout::left_to_right(egui::Align::Center),
                                     |ui| {
                                         let edit_w = (ui.available_width() - 4.0).max(120.0);
@@ -3046,7 +3061,7 @@ impl eframe::App for WdUnlockerApp {
                                 );
                             });
 
-                        body_ui.add_space(7.0);
+                        body_ui.add_space(5.0);
 
                         // Confirm New Password
                         body_ui.horizontal(|ui| {
@@ -3068,7 +3083,7 @@ impl eframe::App for WdUnlockerApp {
                                 );
                             }
                         });
-                        body_ui.add_space(3.0);
+                        body_ui.add_space(2.0);
                         let confirm_id = egui::Id::new(CONFIRM_PW_INPUT_ID_KEY);
                         let confirm_focus = ctx.memory(|m| m.has_focus(confirm_id));
                         let confirm_border = if passwords_mismatch {
@@ -3089,11 +3104,11 @@ impl eframe::App for WdUnlockerApp {
                                 confirm_border,
                             ))
                             .corner_radius(CornerRadius::same(8))
-                            .inner_margin(egui::Margin::symmetric(12, 5))
+                            .inner_margin(egui::Margin::symmetric(12, 4))
                             .show(&mut body_ui, |ui| {
                                 let row_w = ui.available_width();
                                 ui.allocate_ui_with_layout(
-                                    Vec2::new(row_w, 22.0),
+                                    Vec2::new(row_w, 24.0),
                                     egui::Layout::left_to_right(egui::Align::Center),
                                     |ui| {
                                         let edit_w = (ui.available_width() - 4.0).max(120.0);
@@ -3115,7 +3130,7 @@ impl eframe::App for WdUnlockerApp {
                                         {
                                             if can_submit {
                                                 submit_change_password = true;
-                                            } else {
+                                            } else if !passwords_mismatch {
                                                 ctx.memory_mut(|m| {
                                                     m.request_focus(egui::Id::new(
                                                         HINT_INPUT_ID_KEY,
@@ -3127,7 +3142,7 @@ impl eframe::App for WdUnlockerApp {
                                 );
                             });
 
-                        body_ui.add_space(7.0);
+                        body_ui.add_space(5.0);
 
                         // Password Hint (Optional — clear to remove)
                         body_ui.horizontal(|ui| {
@@ -3162,7 +3177,7 @@ impl eframe::App for WdUnlockerApp {
                                 );
                             }
                         });
-                        body_ui.add_space(3.0);
+                        body_ui.add_space(2.0);
                         let hint_id = egui::Id::new(HINT_INPUT_ID_KEY);
                         let hint_focus = ctx.memory(|m| m.has_focus(hint_id));
                         let hint_border = if hint_invalid {
@@ -3183,11 +3198,11 @@ impl eframe::App for WdUnlockerApp {
                                 hint_border,
                             ))
                             .corner_radius(CornerRadius::same(8))
-                            .inner_margin(egui::Margin::symmetric(12, 5))
+                            .inner_margin(egui::Margin::symmetric(12, 4))
                             .show(&mut body_ui, |ui| {
                                 let row_w = ui.available_width();
                                 ui.allocate_ui_with_layout(
-                                    Vec2::new(row_w, 22.0),
+                                    Vec2::new(row_w, 24.0),
                                     egui::Layout::left_to_right(egui::Align::Center),
                                     |ui| {
                                         let edit_w = (ui.available_width() - 4.0).max(120.0);
@@ -3215,10 +3230,10 @@ impl eframe::App for WdUnlockerApp {
                                 );
                             });
 
-                        body_ui.add_space(12.0);
+                        body_ui.add_space(9.0);
                         let full_w = body_ui.available_width();
                         body_ui.allocate_ui_with_layout(
-                            Vec2::new(full_w, 38.0),
+                            Vec2::new(full_w, 40.0),
                             egui::Layout::left_to_right(egui::Align::Center),
                             |ui| {
                                 ui.spacing_mut().item_spacing.x = 10.0;

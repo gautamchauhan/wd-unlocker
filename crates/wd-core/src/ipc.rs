@@ -570,6 +570,21 @@ mod tests {
             _ => panic!("expected ChangePassword"),
         }
 
+        for hu in [HintUpdate::Keep, HintUpdate::Clear] {
+            let req = HelperRequest::ChangePassword {
+                sg_device: "/dev/sg3".to_string(),
+                current_password: Zeroizing::new("a".to_string()),
+                new_password: Zeroizing::new("b".to_string()),
+                hint_update: hu.clone(),
+            };
+            let j = serde_json::to_string(&req).unwrap();
+            let back: HelperRequest = serde_json::from_str(&j).unwrap();
+            assert!(matches!(
+                back,
+                HelperRequest::ChangePassword { hint_update, .. } if hint_update == hu
+            ));
+        }
+
         let chg_resp = HelperResponse::ChangePassword {
             outcome: ChangePasswordOutcome {
                 hint_warning: Some("hint write failed".to_string()),

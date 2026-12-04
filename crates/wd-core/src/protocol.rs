@@ -512,28 +512,7 @@ pub fn unlock<T: ScsiTransport>(
     match transport.scsi_write(&cdb, &payload) {
         Ok(()) => Ok(UnlockOutcome::Unlocked),
         Err(ProtocolError::ScsiCheckCondition { status, sense }) => {
-            // Do not misclassify device-not-ready (0x02), hardware error (0x04),
-            // or Unit Attention (0x06) as a wrong password.
-            let is_transport_or_hw = matches!(
-                sense,
-                Some(ScsiSense {
-                    sense_key: 0x02 | 0x04 | 0x06,
-                    ..
-                })
-            );
-            if is_transport_or_hw {
-                return Err(ProtocolError::ScsiCheckCondition { status, sense });
-            }
-            // Diagnose whether the password was simply wrong or triggered the 5-attempt lockout.
-            if let Ok(after) = get_encryption_status(transport) {
-                match after.security_status {
-                    SecurityStatus::LockedUnlockBlocked => Err(ProtocolError::UnlockBlocked),
-                    SecurityStatus::Locked => Err(ProtocolError::WrongPassword { sense }),
-                    _ => Err(ProtocolError::ScsiCheckCondition { status, sense }),
-                }
-            } else {
-                Err(ProtocolError::ScsiCheckCondition { status, sense })
-            }
+            Err(diagnose_auth_failure(transport, SecurityStatus::Locked, status, sense))
         }
         Err(e) => Err(e),
     }
@@ -667,10 +646,12 @@ pub(crate) fn diagnose_auth_failure<T: ScsiTransport>(
     status: u8,
     sense: Option<ScsiSense>,
 ) -> ProtocolError {
+    // Do not misclassify Not Ready (0x02), Medium Error (0x03), Hardware Error (0x04),
+    // Unit Attention (0x06), or Aborted Command (0x0B) as a wrong password.
     let is_transport_or_hw = matches!(
         sense,
         Some(ScsiSense {
-            sense_key: 0x02 | 0x04 | 0x06,
+            sense_key: 0x02 | 0x03 | 0x04 | 0x06 | 0x0B,
             ..
         })
     );
@@ -723,13 +704,16 @@ pub fn change_password<T: ScsiTransport>(
     let old_hash = derive_password_hash(current_password, hsb1.iterations, &hsb1.salt_utf16);
     let new_hash = derive_password_hash(new_password, hsb1.iterations, &hsb1.salt_utf16);
 
-    if let Err(err) = send_change_passphrase(
+    let send_res = send_change_passphrase(
         transport,
         pwblen,
         PASS_FLAG_CHANGE,
         Some(&old_hash),
         Some(&new_hash),
-    ) {
+    );
+    drop(old_hash);
+    drop(new_hash);
+    if let Err(err) = send_res {
         return Err(match err {
             ProtocolError::ScsiCheckCondition { status, sense } => {
                 diagnose_auth_failure(transport, SecurityStatus::Unlocked, status, sense)
@@ -740,16 +724,23 @@ pub fn change_password<T: ScsiTransport>(
 
     let mut hint_warning = None;
     if let Some(desired_hint) = target_hint {
-        let updated = encode_hsb1_sector(
+        match encode_hsb1_sector(
             Some(&raw_hsb1),
             hsb1.iterations,
             &hsb1.salt_utf16,
             desired_hint.as_deref(),
-        )?;
-        if updated != raw_hsb1 {
-            if let Err(err) = write_hsb1_raw(transport, &updated) {
+        ) {
+            Ok(updated) if updated != raw_hsb1 => {
+                if let Err(err) = write_hsb1_raw(transport, &updated) {
+                    hint_warning = Some(format!(
+                        "Password was changed, but updating the hint failed: {err}"
+                    ));
+                }
+            }
+            Ok(_) => {}
+            Err(err) => {
                 hint_warning = Some(format!(
-                    "Password was changed, but updating the hint failed: {err}"
+                    "Password was changed, but encoding the updated hint failed: {err}"
                 ));
             }
         }
@@ -1560,6 +1551,35 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err2, ProtocolError::UnlockBlocked));
         mock_blocked.assert_exhausted();
+
+        // Aborted Command (0x0B) or Medium Error (0x03) must NOT be misclassified as WrongPassword
+        for sense_key in [0x03u8, 0x0Bu8] {
+            let mut mock_hw = MockTransport::new(vec![
+                MockStep::Read {
+                    expected_opcode: 0xC0,
+                    response: Ok(build_status_bytes(0x02, 0x28)),
+                },
+                MockStep::Read {
+                    expected_opcode: 0xD8,
+                    response: Ok(hsb1.to_vec()),
+                },
+                MockStep::Write {
+                    expected_cdb: vec![0xC1, 0xE2, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 72, 0x00],
+                    expected_len: 72,
+                    response: Err(ProtocolError::ScsiCheckCondition {
+                        status: 0x02,
+                        sense: Some(ScsiSense {
+                            sense_key,
+                            asc: 0x00,
+                            ascq: 0x00,
+                        }),
+                    }),
+                },
+            ]);
+            let err_hw = change_password(&mut mock_hw, "old", "new", &HintUpdate::Keep).unwrap_err();
+            assert!(matches!(err_hw, ProtocolError::ScsiCheckCondition { .. }));
+            mock_hw.assert_exhausted();
+        }
     }
 
     #[test]

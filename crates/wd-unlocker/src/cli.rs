@@ -706,21 +706,13 @@ fn cmd_change_password(args: &[String]) -> ExitCode {
     let (current_password, new_password) = if passwords_stdin {
         let stdin = io::stdin();
         let mut locked = stdin.lock();
-        let cur = match read_line_zeroized(&mut locked, "current password") {
-            Ok(p) => p,
+        match read_two_passwords_from_reader(&mut locked) {
+            Ok(pair) => pair,
             Err(e) => {
-                eprintln!("Error reading current password from stdin: {e}");
+                eprintln!("Error reading passwords from stdin: {e}");
                 return ExitCode::FAILURE;
             }
-        };
-        let new_pw = match read_line_zeroized(&mut locked, "new password") {
-            Ok(p) => p,
-            Err(e) => {
-                eprintln!("Error reading new password from stdin: {e}");
-                return ExitCode::FAILURE;
-            }
-        };
-        (cur, new_pw)
+        }
     } else {
         let cur = match prompt_password_hidden("Enter current WD disk password: ") {
             Ok(p) => p,
@@ -1006,6 +998,28 @@ fn read_line_zeroized<R: Read>(reader: &mut R, label: &str) -> io::Result<Zeroiz
     Ok(Zeroizing::new(s))
 }
 
+fn read_two_passwords_from_reader<R: Read>(
+    reader: &mut R,
+) -> io::Result<(Zeroizing<String>, Zeroizing<String>)> {
+    let cur = read_line_zeroized(reader, "current password")?;
+    let new_pw = read_line_zeroized(reader, "new password")?;
+    let mut extra = Zeroizing::new([0u8; 1]);
+    loop {
+        match reader.read(&mut *extra) {
+            Ok(0) => break,
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unexpected extra input on stdin (expected exactly two lines: current password and new password; embedded newlines are not supported)",
+                ));
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok((cur, new_pw))
+}
+
 fn read_password_from_stdin() -> io::Result<Zeroizing<String>> {
     let mut raw = Zeroizing::new(Vec::with_capacity(256));
     io::stdin()
@@ -1133,5 +1147,35 @@ fn print_helper_error(err: &HelperError) {
             eprintln!("Hint: Run ./install.sh once to install wd-unlocker-helper.");
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn read_two_passwords_accepts_lf_and_crlf_and_rejects_extra_lines() {
+        let mut lf = Cursor::new(b"old-pass\nnew-pass\n".as_slice());
+        let (old, new) = read_two_passwords_from_reader(&mut lf).unwrap();
+        assert_eq!(old.as_str(), "old-pass");
+        assert_eq!(new.as_str(), "new-pass");
+
+        let mut crlf_no_trailing = Cursor::new(b"old-pass\r\nnew-pass".as_slice());
+        let (old2, new2) = read_two_passwords_from_reader(&mut crlf_no_trailing).unwrap();
+        assert_eq!(old2.as_str(), "old-pass");
+        assert_eq!(new2.as_str(), "new-pass");
+
+        let mut one_line = Cursor::new(b"only-old\n".as_slice());
+        let (old3, new3) = read_two_passwords_from_reader(&mut one_line).unwrap();
+        assert_eq!(old3.as_str(), "only-old");
+        assert!(new3.is_empty());
+
+        let mut three_lines = Cursor::new(b"old\nnew\nextra\n".as_slice());
+        assert!(read_two_passwords_from_reader(&mut three_lines).is_err());
+
+        let mut trailing_blank = Cursor::new(b"old\nnew\n\n".as_slice());
+        assert!(read_two_passwords_from_reader(&mut trailing_blank).is_err());
     }
 }
