@@ -463,7 +463,7 @@ pub fn derive_password_hash(
     drop(input);
 
     for _ in 1..iters {
-        hasher.update(*hash);
+        hasher.update(hash.as_slice());
         hasher.finalize_into_reset((&mut *hash).into());
     }
     hash

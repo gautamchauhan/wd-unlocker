@@ -2,7 +2,8 @@ use std::io::{self, Read};
 use std::process::ExitCode;
 
 use wd_core::ipc::{
-    ErrorKind, HelperError, HelperRequest, HelperResponse, ProbeResult, MAX_HELPER_STDIN_BYTES,
+    ErrorKind, HelperError, HelperRequest, HelperResponse, ProbeResult, UnbufferedStdin,
+    MAX_HELPER_STDIN_BYTES,
 };
 use wd_core::protocol;
 use wd_core::sg::SgDevice;
@@ -123,9 +124,8 @@ fn read_request_from_reader<R: Read>(reader: &mut R) -> Result<HelperRequest, He
 }
 
 fn read_request_from_stdin() -> Result<HelperRequest, HelperError> {
-    let stdin = io::stdin();
-    let mut locked = stdin.lock();
-    read_request_from_reader(&mut locked)
+    let mut stdin = UnbufferedStdin::open();
+    read_request_from_reader(&mut stdin)
 }
 
 fn main() -> ExitCode {

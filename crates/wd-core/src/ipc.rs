@@ -1,5 +1,8 @@
 use std::fmt;
+use std::fs::File;
 use std::io::{self, Read, Write};
+use std::mem::ManuallyDrop;
+use std::os::fd::FromRawFd;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -22,6 +25,26 @@ pub const MAX_HELPER_STDIN_BYTES: usize = 64 * 1024;
 
 const HELPER_TIMEOUT: Duration = Duration::from_secs(25);
 const MAX_HELPER_OUTPUT_BYTES: u64 = 64 * 1024;
+
+/// Unbuffered reader over POSIX stdin (fd 0) that bypasses `std::io::Stdin`'s
+/// internal 8 KiB `BufReader` so secret bytes are read directly into caller-owned
+/// `Zeroizing` buffers without leaving copies in stdlib's global buffer.
+pub struct UnbufferedStdin(ManuallyDrop<File>);
+
+impl UnbufferedStdin {
+    pub fn open() -> Self {
+        // SAFETY: fd 0 is the process's standard input descriptor; ManuallyDrop
+        // ensures we never close fd 0 when this wrapper is dropped.
+        let file = unsafe { File::from_raw_fd(0) };
+        Self(ManuallyDrop::new(file))
+    }
+}
+
+impl Read for UnbufferedStdin {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        (&*self.0).read(buf)
+    }
+}
 
 mod serde_zeroizing_string {
     use serde::{Deserialize, Deserializer, Serializer};
@@ -784,5 +807,30 @@ mod tests {
         let buf = serialize_request_bounded(&req).unwrap();
         assert_eq!(buf.capacity(), MAX_HELPER_STDIN_BYTES);
         assert!(buf.len() <= MAX_HELPER_STDIN_BYTES);
+
+        // Exact boundary: serialized length == MAX_HELPER_STDIN_BYTES fits without reallocating,
+        // while serialized length == MAX_HELPER_STDIN_BYTES + 1 fails with InvalidInput.
+        let empty_unlock = HelperRequest::Unlock {
+            sg_device: "/dev/sg0".to_string(),
+            password: Zeroizing::new(String::new()),
+        };
+        let envelope_len = serde_json::to_string(&empty_unlock).unwrap().len();
+        let exact_pw_len = MAX_HELPER_STDIN_BYTES - envelope_len;
+
+        let exact_req = HelperRequest::Unlock {
+            sg_device: "/dev/sg0".to_string(),
+            password: Zeroizing::new("a".repeat(exact_pw_len)),
+        };
+        let exact_buf = serialize_request_bounded(&exact_req).unwrap();
+        assert_eq!(exact_buf.len(), MAX_HELPER_STDIN_BYTES);
+        assert_eq!(exact_buf.capacity(), MAX_HELPER_STDIN_BYTES);
+
+        let over_req = HelperRequest::Unlock {
+            sg_device: "/dev/sg0".to_string(),
+            password: Zeroizing::new("a".repeat(exact_pw_len + 1)),
+        };
+        let err = serialize_request_bounded(&over_req).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::InvalidInput);
+        assert!(err.message.contains("exceeds maximum allowed size"));
     }
 }

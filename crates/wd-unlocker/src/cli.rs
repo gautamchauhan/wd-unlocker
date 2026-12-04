@@ -10,7 +10,7 @@ use wd_core::detect::{detect_wd_drives, DetectedDrive};
 use wd_core::format_size;
 use wd_core::ipc::{
     change_drive_password, disable_drive_password, probe_drive, set_drive_password, unlock_drive,
-    ErrorKind, HelperError, ProbeResult, MAX_PASSWORD_BYTES,
+    ErrorKind, HelperError, ProbeResult, UnbufferedStdin, MAX_PASSWORD_BYTES,
 };
 use wd_core::protocol::{
     normalize_and_validate_hint, ChangePasswordOutcome, DisablePasswordOutcome, HintUpdate,
@@ -703,9 +703,8 @@ fn cmd_change_password(args: &[String]) -> ExitCode {
     }
 
     let (current_password, new_password) = if passwords_stdin {
-        let stdin = io::stdin();
-        let mut locked = stdin.lock();
-        match read_two_passwords_from_reader(&mut locked) {
+        let mut stdin = UnbufferedStdin::open();
+        match read_two_passwords_from_reader(&mut stdin) {
             Ok(pair) => pair,
             Err(e) => {
                 eprintln!("Error reading passwords from stdin: {e}");
@@ -1200,9 +1199,8 @@ fn read_password_from_reader<R: Read>(reader: &mut R) -> io::Result<Zeroizing<St
 }
 
 fn read_password_from_stdin() -> io::Result<Zeroizing<String>> {
-    let stdin = io::stdin();
-    let mut locked = stdin.lock();
-    read_password_from_reader(&mut locked)
+    let mut stdin = UnbufferedStdin::open();
+    read_password_from_reader(&mut stdin)
 }
 
 struct EchoGuard {
@@ -1267,9 +1265,8 @@ fn prompt_password_hidden(prompt: &str) -> io::Result<Zeroizing<String>> {
     }
 
     // Fallback if /dev/tty is unavailable.
-    let stdin = io::stdin();
-    let mut locked = stdin.lock();
-    read_line_zeroized(&mut locked, "password")
+    let mut stdin = UnbufferedStdin::open();
+    read_line_zeroized(&mut stdin, "password")
 }
 
 fn prompt_line_visible(prompt: &str) -> io::Result<String> {
@@ -1279,9 +1276,8 @@ fn prompt_line_visible(prompt: &str) -> io::Result<String> {
         let line = read_line_zeroized(&mut tty, "hint")?;
         return Ok(line.as_str().to_string());
     }
-    let stdin = io::stdin();
-    let mut locked = stdin.lock();
-    let line = read_line_zeroized(&mut locked, "hint")?;
+    let mut stdin = UnbufferedStdin::open();
+    let line = read_line_zeroized(&mut stdin, "hint")?;
     Ok(line.as_str().to_string())
 }
 
