@@ -1095,11 +1095,13 @@ fn drive_target(drive: &DetectedDrive) -> Result<TargetDevice, String> {
 }
 
 fn read_line_zeroized<R: Read>(reader: &mut R, label: &str) -> io::Result<Zeroizing<String>> {
-    let mut bytes = Zeroizing::new(Vec::with_capacity(256));
-    let mut b = [0u8; 1];
+    // Pre-allocate to the exact maximum buffered length (MAX_PASSWORD_BYTES + 1 for trailing '\r')
+    // so pushing secret bytes never triggers a heap reallocation leaving unzeroized copies.
+    let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_PASSWORD_BYTES + 1));
+    let mut b = Zeroizing::new([0u8; 1]);
     let mut saw_newline = false;
     loop {
-        match reader.read(&mut b) {
+        match reader.read(&mut *b) {
             Ok(0) => break,
             Ok(_) => {
                 if b[0] == b'\n' {
@@ -1114,6 +1116,7 @@ fn read_line_zeroized<R: Read>(reader: &mut R, label: &str) -> io::Result<Zeroiz
                         format!("{label} exceeds maximum allowed length"),
                     ));
                 }
+                debug_assert!(bytes.len() < bytes.capacity());
                 bytes.push(b[0]);
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -1163,11 +1166,19 @@ fn read_two_passwords_from_reader<R: Read>(
 }
 
 fn read_password_from_reader<R: Read>(reader: &mut R) -> io::Result<Zeroizing<String>> {
-    let mut raw = Zeroizing::new(Vec::with_capacity(256));
-    // Read up to MAX_PASSWORD_BYTES + 2 ("\r\n") + 1 sentinel byte.
-    reader
-        .take((MAX_PASSWORD_BYTES + 3) as u64)
-        .read_to_end(&mut raw)?;
+    // Pre-allocate a fixed-size buffer (MAX_PASSWORD_BYTES + 2 for "\r\n" + 1 overflow sentinel)
+    // and read directly into slices so secret bytes never trigger Vec reallocation.
+    let mut raw = Zeroizing::new(vec![0u8; MAX_PASSWORD_BYTES + 3]);
+    let mut total = 0usize;
+    while total < raw.len() {
+        match reader.read(&mut raw[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    raw.truncate(total);
     if raw.ends_with(b"\n") {
         raw.pop();
         if raw.ends_with(b"\r") {
@@ -1377,5 +1388,41 @@ mod tests {
 
         let mut cur_two_cr_over = Cursor::new(format!("{exact}\n{exact}\r").into_bytes());
         assert!(read_two_passwords_from_reader(&mut cur_two_cr_over).is_err());
+    }
+
+    struct OneByteReader<'a>(&'a [u8]);
+
+    impl Read for OneByteReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.0.is_empty() || buf.is_empty() {
+                return Ok(0);
+            }
+            buf[0] = self.0[0];
+            self.0 = &self.0[1..];
+            Ok(1)
+        }
+    }
+
+    #[test]
+    fn password_stdin_readers_never_reallocate_near_or_at_limit() {
+        for size in [
+            MAX_PASSWORD_BYTES - 16,
+            MAX_PASSWORD_BYTES - 1,
+            MAX_PASSWORD_BYTES,
+        ] {
+            let single = format!("{}\r\n", "p".repeat(size));
+            let mut single_reader = OneByteReader(single.as_bytes());
+            let pw = read_password_from_reader(&mut single_reader).unwrap();
+            assert_eq!(pw.len(), size);
+            assert_eq!(pw.capacity(), MAX_PASSWORD_BYTES + 3);
+
+            let pair = format!("{}\r\n{}\r\n", "a".repeat(size), "b".repeat(size));
+            let mut pair_reader = OneByteReader(pair.as_bytes());
+            let (p1, p2) = read_two_passwords_from_reader(&mut pair_reader).unwrap();
+            assert_eq!(p1.len(), size);
+            assert_eq!(p2.len(), size);
+            assert_eq!(p1.capacity(), MAX_PASSWORD_BYTES + 1);
+            assert_eq!(p2.capacity(), MAX_PASSWORD_BYTES + 1);
+        }
     }
 }

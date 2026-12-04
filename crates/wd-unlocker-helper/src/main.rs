@@ -74,23 +74,33 @@ fn handle_request(req: HelperRequest) -> HelperResponse {
     }
 }
 
-fn read_request_from_reader<R: Read>(reader: &mut R) -> Result<HelperRequest, HelperError> {
-    let mut raw = Zeroizing::new(Vec::new());
-    reader
-        .take((MAX_HELPER_STDIN_BYTES + 1) as u64)
-        .read_to_end(&mut raw)
-        .map_err(|e| HelperError {
-            kind: ErrorKind::HelperFailed,
-            message: format!("failed reading request from stdin: {e}"),
-        })?;
+fn read_bounded_utf8_from_reader<R: Read>(reader: &mut R) -> Result<Zeroizing<String>, HelperError> {
+    // Pre-allocate a fixed-size buffer and read directly into slices (avoiding Read::read_to_end,
+    // which calls Vec::reserve(32) near capacity and can reallocate without zeroizing old memory).
+    let mut raw = Zeroizing::new(vec![0u8; MAX_HELPER_STDIN_BYTES + 1]);
+    let mut total = 0usize;
+    while total < raw.len() {
+        match reader.read(&mut raw[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(HelperError {
+                    kind: ErrorKind::HelperFailed,
+                    message: format!("failed reading request from stdin: {e}"),
+                });
+            }
+        }
+    }
 
-    if raw.len() > MAX_HELPER_STDIN_BYTES {
+    if total > MAX_HELPER_STDIN_BYTES {
         return Err(HelperError {
             kind: ErrorKind::InvalidInput,
             message: "request exceeds maximum allowed size".to_string(),
         });
     }
 
+    raw.truncate(total);
     let text = Zeroizing::new(
         String::from_utf8(std::mem::take(&mut *raw)).map_err(|e| {
             let mut bad_bytes = e.into_bytes();
@@ -101,7 +111,11 @@ fn read_request_from_reader<R: Read>(reader: &mut R) -> Result<HelperRequest, He
             }
         })?,
     );
+    Ok(text)
+}
 
+fn read_request_from_reader<R: Read>(reader: &mut R) -> Result<HelperRequest, HelperError> {
+    let text = read_bounded_utf8_from_reader(reader)?;
     serde_json::from_str::<HelperRequest>(text.trim()).map_err(|e| HelperError {
         kind: ErrorKind::HelperFailed,
         message: format!("invalid JSON request: {e}"),
@@ -202,5 +216,44 @@ mod tests {
         let err_json = read_request_from_reader(&mut cur_json).unwrap_err();
         assert_eq!(err_json.kind, ErrorKind::HelperFailed);
         assert!(err_json.message.contains("invalid JSON"));
+    }
+
+    struct OneByteReader<'a>(&'a [u8]);
+
+    impl Read for OneByteReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.0.is_empty() || buf.is_empty() {
+                return Ok(0);
+            }
+            buf[0] = self.0[0];
+            self.0 = &self.0[1..];
+            Ok(1)
+        }
+    }
+
+    #[test]
+    fn read_bounded_utf8_never_reallocates_near_or_at_limit() {
+        for size in [
+            MAX_HELPER_STDIN_BYTES - 16,
+            MAX_HELPER_STDIN_BYTES - 1,
+            MAX_HELPER_STDIN_BYTES,
+        ] {
+            let data = vec![b'x'; size];
+            let mut reader = OneByteReader(&data);
+            let text = read_bounded_utf8_from_reader(&mut reader).unwrap();
+            assert_eq!(text.len(), size);
+            assert_eq!(text.capacity(), MAX_HELPER_STDIN_BYTES + 1);
+        }
+
+        // Exact MAX_HELPER_STDIN_BYTES valid JSON request parses cleanly via chunked reads
+        let base = r#"{"op":"probe","sg_device":"/dev/sg0"}"#;
+        let padded = format!("{base}{}", " ".repeat(MAX_HELPER_STDIN_BYTES - base.len()));
+        assert_eq!(padded.len(), MAX_HELPER_STDIN_BYTES);
+        let mut reader = OneByteReader(padded.as_bytes());
+        let parsed = read_request_from_reader(&mut reader).unwrap();
+        assert!(matches!(
+            parsed,
+            HelperRequest::Probe { sg_device } if sg_device == "/dev/sg0"
+        ));
     }
 }

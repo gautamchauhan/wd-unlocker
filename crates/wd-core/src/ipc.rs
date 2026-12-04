@@ -1,5 +1,5 @@
 use std::fmt;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -229,19 +229,57 @@ pub fn find_helper_binary() -> Option<PathBuf> {
     None
 }
 
+struct BoundedVecWriter<'a> {
+    buf: &'a mut Vec<u8>,
+    limit: usize,
+    overflowed: bool,
+}
+
+impl Write for BoundedVecWriter<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let remaining = self.limit.saturating_sub(self.buf.len());
+        if data.len() > remaining {
+            self.overflowed = true;
+            return Err(io::Error::other("buffer limit exceeded"));
+        }
+        debug_assert!(self.buf.len() + data.len() <= self.buf.capacity());
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn serialize_request_bounded(request: &HelperRequest) -> Result<Zeroizing<Vec<u8>>, HelperError> {
+    // Pre-allocate to the maximum allowed JSON size and write through BoundedVecWriter
+    // so secret bytes can never trigger a heap reallocation leaving unzeroized copies.
+    let mut payload = Zeroizing::new(Vec::with_capacity(MAX_HELPER_STDIN_BYTES));
+    let mut writer = BoundedVecWriter {
+        buf: &mut payload,
+        limit: MAX_HELPER_STDIN_BYTES,
+        overflowed: false,
+    };
+    if let Err(e) = serde_json::to_writer(&mut writer, request) {
+        if writer.overflowed {
+            return Err(HelperError {
+                kind: ErrorKind::InvalidInput,
+                message: "request exceeds maximum allowed size".to_string(),
+            });
+        }
+        return Err(HelperError {
+            kind: ErrorKind::HelperFailed,
+            message: format!("failed to serialize helper request: {e}"),
+        });
+    }
+    Ok(payload)
+}
+
 pub fn call_helper(request: &HelperRequest) -> Result<HelperResponse, HelperError> {
     // Serialize and validate size before locating/spawning the helper so oversized
     // requests fail fast with InvalidInput and never leak an un-reaped child process.
-    let payload = Zeroizing::new(serde_json::to_string(request).map_err(|e| HelperError {
-        kind: ErrorKind::HelperFailed,
-        message: format!("failed to serialize helper request: {e}"),
-    })?);
-    if payload.len() > MAX_HELPER_STDIN_BYTES {
-        return Err(HelperError {
-            kind: ErrorKind::InvalidInput,
-            message: "request exceeds maximum allowed size".to_string(),
-        });
-    }
+    let payload = serialize_request_bounded(request)?;
 
     let helper_path = find_helper_binary().ok_or_else(|| HelperError {
         kind: ErrorKind::HelperNotFound,
@@ -260,7 +298,7 @@ pub fn call_helper(request: &HelperRequest) -> Result<HelperResponse, HelperErro
         })?;
 
     if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(payload.as_bytes());
+        let _ = stdin.write_all(&payload);
         let _ = stdin.flush();
     }
     // Zeroize and release serialized password immediately after closing stdin.
@@ -732,5 +770,19 @@ mod tests {
         let err = call_helper(&oversized).unwrap_err();
         assert_eq!(err.kind, ErrorKind::InvalidInput);
         assert!(err.message.contains("exceeds maximum allowed size"));
+    }
+
+    #[test]
+    fn serialize_request_bounded_never_reallocates() {
+        let worst_pw = "\x01".repeat(MAX_PASSWORD_BYTES);
+        let req = HelperRequest::ChangePassword {
+            sg_device: "/dev/sg0".to_string(),
+            current_password: Zeroizing::new(worst_pw.clone()),
+            new_password: Zeroizing::new(worst_pw),
+            hint_update: HintUpdate::Keep,
+        };
+        let buf = serialize_request_bounded(&req).unwrap();
+        assert_eq!(buf.capacity(), MAX_HELPER_STDIN_BYTES);
+        assert!(buf.len() <= MAX_HELPER_STDIN_BYTES);
     }
 }

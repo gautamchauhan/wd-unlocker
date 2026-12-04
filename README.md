@@ -31,7 +31,7 @@ A pure-Rust GUI and CLI application for unlocking hardware-encrypted Western Dig
 ## Prerequisites
 
 - Linux with the kernel `sg` (SCSI generic) driver (built-in on Ubuntu/Debian/Fedora/Arch)
-- Rust toolchain (`cargo` / `rustc` ≥ 1.81) only when building from source (not required for prebuilt GitHub Release tarballs)
+- Rust toolchain (`cargo` / `rustc` ≥ 1.88) only when building from source (not required for prebuilt GitHub Release tarballs)
 - `setcap` (`libcap2-bin` on Debian/Ubuntu) and `sudo` **once** during `./install.sh`
 
 ## Installation
