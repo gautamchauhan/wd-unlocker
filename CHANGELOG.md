@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Sanitized dark and light mode UI screenshots in `docs/images/` embedded in `README.md`, along with CI/release badges, trademark disclaimer, and security callout.
 
 ### Changed
+- **Hardened secret memory zeroization:** upgraded `sha2` to `0.11` with its `zeroize` feature (`Sha256` state and block buffer zeroized on drop, writing digests directly into `Zeroizing<[u8; 32]>` via `finalize_into_reset`, raising MSRV to Rust 1.88) and replaced growing stdin/IPC secret buffers with fixed-capacity pre-allocated `Zeroizing<Vec<u8>>` buffers that never reallocate.
 - Sanitized built-in GUI preview fixture data in `crates/wd-unlocker/src/gui.rs` to use generic placeholder serial, volume label, and mount path.
 - Hardened `install.sh` and `uninstall.sh` for clean `shellcheck` compliance.
 

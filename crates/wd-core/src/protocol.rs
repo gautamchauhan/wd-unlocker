@@ -312,8 +312,8 @@ pub fn parse_hsb1(sector: &[u8; BLOCK_SIZE]) -> Result<Hsb1Info, ProtocolError> 
     }
 
     let mut salt_utf16 = Vec::with_capacity(4);
-    for chunk in sector[12..20].chunks_exact(2) {
-        let code = u16::from_le_bytes([chunk[0], chunk[1]]);
+    for &chunk in sector[12..20].as_chunks::<2>().0 {
+        let code = u16::from_le_bytes(chunk);
         if code == 0 {
             break;
         }
@@ -321,8 +321,8 @@ pub fn parse_hsb1(sector: &[u8; BLOCK_SIZE]) -> Result<Hsb1Info, ProtocolError> 
     }
 
     let mut hint_utf16 = Vec::new();
-    for chunk in sector[24..226].chunks_exact(2) {
-        let code = u16::from_le_bytes([chunk[0], chunk[1]]);
+    for &chunk in sector[24..226].as_chunks::<2>().0 {
+        let code = u16::from_le_bytes(chunk);
         if code == 0 {
             break;
         }
@@ -459,12 +459,12 @@ pub fn derive_password_hash(
     let mut hash = Zeroizing::new([0u8; 32]);
     let mut hasher = Sha256::new();
     hasher.update(input.as_slice());
-    hash.copy_from_slice(&hasher.finalize_reset());
+    hasher.finalize_into_reset((&mut *hash).into());
     drop(input);
 
     for _ in 1..iters {
-        hasher.update(*hash);
-        hash.copy_from_slice(&hasher.finalize_reset());
+        hasher.update(hash.as_slice());
+        hasher.finalize_into_reset((&mut *hash).into());
     }
     hash
 }
@@ -1972,5 +1972,11 @@ mod tests {
             Err(ProtocolError::UnsupportedCipher(CipherId::Unknown(0xFF)))
         ));
         mock_bad_cipher.assert_exhausted();
+    }
+
+    #[test]
+    fn sha256_hasher_implements_zeroize_on_drop() {
+        fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<Sha256>();
     }
 }
