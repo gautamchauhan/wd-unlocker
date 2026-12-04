@@ -2575,7 +2575,9 @@ const APP_ICON_PNG: &[u8] =
 /// Decode the embedded 128x128 RGBA application icon PNG.
 fn build_app_icon() -> egui::IconData {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(APP_ICON_PNG));
-    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    decoder.set_transformations(
+        png::Transformations::EXPAND | png::Transformations::STRIP_16 | png::Transformations::ALPHA,
+    );
     let mut reader = decoder
         .read_info()
         .expect("embedded wd-unlocker icon PNG header should be valid");
@@ -2587,8 +2589,9 @@ fn build_app_icon() -> egui::IconData {
         .next_frame(&mut rgba)
         .expect("embedded wd-unlocker icon PNG frame should decode");
     rgba.truncate(info.buffer_size());
-    debug_assert_eq!(info.color_type, png::ColorType::Rgba);
-    debug_assert_eq!(info.bit_depth, png::BitDepth::Eight);
+    assert_eq!(info.color_type, png::ColorType::Rgba);
+    assert_eq!(info.bit_depth, png::BitDepth::Eight);
+    assert_eq!(rgba.len(), (info.width as usize) * (info.height as usize) * 4);
     egui::IconData {
         rgba,
         width: info.width,

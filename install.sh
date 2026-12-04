@@ -19,6 +19,21 @@ if [ "${EUID}" -eq 0 ]; then
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+ICON_SRC_ROOT="$SCRIPT_DIR/assets/icons/hicolor"
+ICON_SIZES=(16x16 24x24 32x32 48x48 64x64 128x128 256x256 512x512)
+
+if [ ! -d "$ICON_SRC_ROOT" ]; then
+    echo "Error: Icon assets directory not found at '$ICON_SRC_ROOT'."
+    exit 1
+fi
+
+for size in "${ICON_SIZES[@]}"; do
+    src_icon="$ICON_SRC_ROOT/$size/apps/wd-unlocker.png"
+    if [ ! -f "$src_icon" ]; then
+        echo "Error: Expected icon file missing: '$src_icon'."
+        exit 1
+    fi
+done
 
 if ! command -v cargo >/dev/null 2>&1; then
     echo "Error: 'cargo' (Rust toolchain) was not found in PATH."
@@ -75,27 +90,23 @@ sudo udevadm trigger --subsystem-match=scsi_generic
 sudo udevadm settle
 
 echo "[4/4] Installing application icons and desktop entry..."
-DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
-ICON_SRC_ROOT="$SCRIPT_DIR/assets/icons/hicolor"
-ICON_DEST_ROOT="$DATA_HOME/icons/hicolor"
-ICON_SIZES=(16x16 24x24 32x32 48x48 64x64 128x128 256x256 512x512)
-
-if [ ! -d "$ICON_SRC_ROOT" ]; then
-    echo "Error: Icon assets directory not found at '$ICON_SRC_ROOT'."
-    exit 1
+if [[ "${XDG_DATA_HOME:-}" == /* ]]; then
+    DATA_HOME="${XDG_DATA_HOME%/}"
+else
+    DATA_HOME="$HOME/.local/share"
 fi
+ICON_DEST_ROOT="$DATA_HOME/icons/hicolor"
 
 for size in "${ICON_SIZES[@]}"; do
     src_icon="$ICON_SRC_ROOT/$size/apps/wd-unlocker.png"
-    if [ ! -f "$src_icon" ]; then
-        echo "Error: Expected icon file missing: '$src_icon'."
-        exit 1
-    fi
     install -D -m 0644 "$src_icon" "$ICON_DEST_ROOT/$size/apps/wd-unlocker.png"
 done
 
+touch "$ICON_DEST_ROOT" 2>/dev/null || true
 if command -v gtk-update-icon-cache >/dev/null 2>&1; then
     gtk-update-icon-cache -f -t "$ICON_DEST_ROOT" >/dev/null 2>&1 || true
+elif command -v gtk4-update-icon-cache >/dev/null 2>&1; then
+    gtk4-update-icon-cache -f -t "$ICON_DEST_ROOT" >/dev/null 2>&1 || true
 fi
 
 APPS_DIR="$DATA_HOME/applications"
