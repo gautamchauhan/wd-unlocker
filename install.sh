@@ -15,8 +15,8 @@ Install wd-unlocker, wd-unlocker-helper (with cap_sys_rawio+ep), udev rules,
 application icons, and the desktop entry.
 
 Options:
-  --prebuilt      Install prebuilt ./wd-unlocker and ./wd-unlocker-helper
-                  binaries from this directory without running cargo
+  --prebuilt      Install prebuilt wd-unlocker and wd-unlocker-helper
+                  binaries located alongside install.sh without running cargo
   --from-source   Build release binaries from source with cargo
   -h, --help      Show this help message and exit
 
@@ -83,10 +83,33 @@ for size in "${ICON_SIZES[@]}"; do
     fi
 done
 
-if [ ! -f "$UDEV_RULE_SRC" ]; then
-    echo "Error: Expected udev rule file missing: '$UDEV_RULE_SRC'."
+if [ -L "$UDEV_RULE_SRC" ] || [ ! -f "$UDEV_RULE_SRC" ] || [ ! -r "$UDEV_RULE_SRC" ] || [ ! -s "$UDEV_RULE_SRC" ]; then
+    echo "Error: Expected regular readable udev rule file missing or invalid: '$UDEV_RULE_SRC'." >&2
     exit 1
 fi
+
+is_elf_binary() {
+    local target="$1"
+    local magic
+    magic="$(LC_ALL=C od -An -tx1 -N4 -- "$target" 2>/dev/null | tr -d '[:space:]')" || return 1
+    [ "$magic" = "7f454c46" ]
+}
+
+validate_binary() {
+    local target="$1"
+    local kind="$2"
+    if [ -L "$target" ] || [ ! -f "$target" ] || [ ! -r "$target" ] || [ ! -s "$target" ]; then
+        echo "Error: ${kind} binary not found, unreadable, empty, or is a symlink: '$target'." >&2
+        if [ "$kind" = "Prebuilt" ]; then
+            echo "Extract a complete release tarball or run ./install.sh from a source checkout." >&2
+        fi
+        exit 1
+    fi
+    if ! is_elf_binary "$target"; then
+        echo "Error: ${kind} binary is not a valid Linux ELF executable: '$target'." >&2
+        exit 1
+    fi
+}
 
 if [ "$INSTALL_MODE" = "auto" ]; then
     if [ -f "$SCRIPT_DIR/Cargo.toml" ]; then
@@ -98,13 +121,13 @@ fi
 
 if [ "$INSTALL_MODE" = "source" ]; then
     if [ ! -f "$SCRIPT_DIR/Cargo.toml" ]; then
-        echo "Error: '--from-source' requested, but '$SCRIPT_DIR/Cargo.toml' was not found."
+        echo "Error: '--from-source' requested, but '$SCRIPT_DIR/Cargo.toml' was not found." >&2
         exit 1
     fi
     if ! command -v cargo >/dev/null 2>&1; then
-        echo "Error: 'cargo' (Rust toolchain) was not found in PATH."
-        echo "Install Rust via https://rustup.rs/ or your distribution's package manager:"
-        echo "  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"
+        echo "Error: 'cargo' (Rust toolchain) was not found in PATH." >&2
+        echo "Install Rust via https://rustup.rs/ or your distribution's package manager:" >&2
+        echo "  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh" >&2
         exit 1
     fi
     BIN_MAIN="$SCRIPT_DIR/target/release/wd-unlocker"
@@ -112,16 +135,8 @@ if [ "$INSTALL_MODE" = "source" ]; then
 else
     BIN_MAIN="$SCRIPT_DIR/wd-unlocker"
     BIN_HELPER="$SCRIPT_DIR/wd-unlocker-helper"
-    if [ ! -f "$BIN_MAIN" ] || [ ! -s "$BIN_MAIN" ]; then
-        echo "Error: Prebuilt binary not found or empty: '$BIN_MAIN'."
-        echo "Extract a complete release tarball or run ./install.sh from a source checkout."
-        exit 1
-    fi
-    if [ ! -f "$BIN_HELPER" ] || [ ! -s "$BIN_HELPER" ]; then
-        echo "Error: Prebuilt binary not found or empty: '$BIN_HELPER'."
-        echo "Extract a complete release tarball or run ./install.sh from a source checkout."
-        exit 1
-    fi
+    validate_binary "$BIN_MAIN" "Prebuilt"
+    validate_binary "$BIN_HELPER" "Prebuilt"
 fi
 
 find_setcap() {
@@ -139,6 +154,8 @@ find_setcap() {
 if [ "$INSTALL_MODE" = "source" ]; then
     echo "[1/4] Building wd-unlocker and wd-unlocker-helper (release)..."
     (cd "$SCRIPT_DIR" && cargo build --release --workspace)
+    validate_binary "$BIN_MAIN" "Built"
+    validate_binary "$BIN_HELPER" "Built"
 else
     echo "[1/4] Using prebuilt wd-unlocker and wd-unlocker-helper binaries..."
 fi
