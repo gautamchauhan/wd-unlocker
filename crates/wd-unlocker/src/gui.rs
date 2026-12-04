@@ -905,7 +905,7 @@ impl WdUnlockerApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                    if !self.busy {
+                    if !self.busy && self.active_panel == ActivePanel::Main {
                         self.start_refresh(ctx, false);
                     }
                 }
@@ -935,11 +935,11 @@ impl WdUnlockerApp {
                         .map(|d| d.drive.block_device.clone());
                     self.drives = drives;
 
-                    if let Some(prev) = prev_block {
+                    if let Some(ref prev) = prev_block {
                         if let Some(pos) = self
                             .drives
                             .iter()
-                            .position(|d| d.drive.block_device == prev)
+                            .position(|d| d.drive.block_device == *prev)
                         {
                             self.selected_idx = pos;
                         } else {
@@ -986,6 +986,15 @@ impl WdUnlockerApp {
                             self.post_unlock_polls.clear();
                             self.hide_form_until_unlocked = false;
                         }
+                    }
+
+                    let new_block = self
+                        .selected_drive()
+                        .map(|d| d.drive.block_device.clone());
+                    let target_changed = prev_block != new_block;
+                    if target_changed {
+                        self.clear_password(ctx);
+                        self.close_panel(ctx);
                     }
 
                     if self.active_panel == ActivePanel::SetPassword
@@ -1095,22 +1104,32 @@ impl WdUnlockerApp {
                             self.start_refresh(ctx, false);
                         }
                         Err(err) => {
-                            let msg = match err.kind {
-                                ErrorKind::PermissionDeniedOpen => {
+                            let (msg, should_refresh) = match err.kind {
+                                ErrorKind::PermissionDeniedOpen => (
                                     "Permission denied on /dev/sg*. Run ./install.sh once."
-                                        .to_string()
-                                }
-                                ErrorKind::PermissionDeniedRawIo => {
+                                        .to_string(),
+                                    false,
+                                ),
+                                ErrorKind::PermissionDeniedRawIo => (
                                     "Helper missing CAP_SYS_RAWIO. Run ./install.sh once."
-                                        .to_string()
-                                }
-                                ErrorKind::HelperNotFound => {
+                                        .to_string(),
+                                    false,
+                                ),
+                                ErrorKind::HelperNotFound => (
                                     "wd-unlocker-helper not found. Run ./install.sh once."
-                                        .to_string()
-                                }
-                                _ => err.message,
+                                        .to_string(),
+                                    false,
+                                ),
+                                ErrorKind::PasswordAlreadySet
+                                | ErrorKind::DriveMustBeUnlocked
+                                | ErrorKind::UnlockBlocked
+                                | ErrorKind::DeviceNotFound => (err.message, true),
+                                _ => (err.message, false),
                             };
                             self.status_banner = Some((StatusTone::Error, msg));
+                            if should_refresh {
+                                self.start_refresh(ctx, false);
+                            }
                         }
                     }
                 }
@@ -2053,8 +2072,11 @@ impl eframe::App for WdUnlockerApp {
                         .layout(egui::Layout::top_down(egui::Align::Min)),
                 );
 
-                // Multi-drive selector (only when >1 WD drive connected)
-                if self.drives.len() > 1 {
+                let in_sub_panel = self.active_panel == ActivePanel::SetPassword
+                    && self.selected_drive().is_some_and(DriveEntry::is_no_lock);
+
+                // Multi-drive selector (only when >1 WD drive connected and on Main view)
+                if self.drives.len() > 1 && !in_sub_panel {
                     let mut drive_changed = false;
                     let row_w = body_ui.available_width();
                     body_ui.allocate_ui_with_layout(
@@ -2110,9 +2132,6 @@ impl eframe::App for WdUnlockerApp {
                     body_ui.add_space(10.0);
                 }
 
-                let in_sub_panel = self.active_panel != ActivePanel::Main
-                    && self.selected_drive().is_some();
-
                 if in_sub_panel {
                     // Compact Target Drive Strip (frees vertical space for password management forms)
                     if let Some(entry) = self.selected_drive() {
@@ -2134,7 +2153,7 @@ impl eframe::App for WdUnlockerApp {
                                                 .color(palette.text_primary),
                                         );
                                         let (pill_text, pill_fg, pill_bg) = if entry.is_no_lock() {
-                                            ("UNENCRYPTED", palette.info, palette.info_bg)
+                                            ("UNENCRYPTED", palette.success, palette.success_bg)
                                         } else {
                                             ("UNLOCKED", palette.success, palette.success_bg)
                                         };
@@ -2449,6 +2468,19 @@ impl eframe::App for WdUnlockerApp {
                                         if self.focus_panel_input_next_frame && !self.busy {
                                             resp.request_focus();
                                             self.focus_panel_input_next_frame = false;
+                                        }
+                                        if resp.lost_focus()
+                                            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                        {
+                                            if can_submit {
+                                                submit_set_password = true;
+                                            } else {
+                                                ctx.memory_mut(|m| {
+                                                    m.request_focus(egui::Id::new(
+                                                        CONFIRM_PW_INPUT_ID_KEY,
+                                                    ));
+                                                });
+                                            }
                                         }
                                         let eye_resp = paint_eye_button(
                                             ui,
@@ -3204,7 +3236,7 @@ pub fn run_gui(opts: GuiOptions) -> Result<(), eframe::Error> {
         viewport: egui::ViewportBuilder::default()
             .with_title("WD Security — Disk Unlocker")
             .with_app_id("wd-unlocker")
-            .with_inner_size([520.0, 520.0])
+            .with_inner_size([520.0, 540.0])
             .with_resizable(false)
             .with_decorations(false)
             .with_transparent(true)

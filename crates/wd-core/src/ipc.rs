@@ -119,7 +119,9 @@ impl From<ProtocolError> for HelperError {
             ProtocolError::WrongPassword { .. } => ErrorKind::WrongPassword,
             ProtocolError::UnlockBlocked => ErrorKind::UnlockBlocked,
             ProtocolError::UnsupportedCipher(_) => ErrorKind::UnsupportedCipher,
-            ProtocolError::PasswordEmpty | ProtocolError::HintTooLong => ErrorKind::InvalidInput,
+            ProtocolError::PasswordEmpty
+            | ProtocolError::HintTooLong
+            | ProtocolError::InvalidHint => ErrorKind::InvalidInput,
             ProtocolError::PasswordAlreadySet => ErrorKind::PasswordAlreadySet,
             ProtocolError::DriveMustBeUnlocked => ErrorKind::DriveMustBeUnlocked,
             _ => ErrorKind::ProtocolError,
@@ -449,8 +451,8 @@ mod tests {
             hint: Some("favorite peak".to_string()),
         };
         let sjson = serde_json::to_string(&set_req).unwrap();
-        let spaused: HelperRequest = serde_json::from_str(&sjson).unwrap();
-        match spaused {
+        let sparsed: HelperRequest = serde_json::from_str(&sjson).unwrap();
+        match sparsed {
             HelperRequest::SetPassword {
                 sg_device,
                 new_password,

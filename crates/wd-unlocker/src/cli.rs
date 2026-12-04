@@ -458,17 +458,22 @@ fn cmd_set_password(args: &[String]) -> ExitCode {
     if !password_stdin {
         match probe_drive(&target.sg_device) {
             Ok(probe) => match probe.status {
-                SecurityStatus::NoLock => {}
+                SecurityStatus::NoLock => {
+                    if probe.cipher.password_block_len().is_none() {
+                        eprintln!("Error: Unsupported cipher: {}", probe.cipher);
+                        return ExitCode::FAILURE;
+                    }
+                }
                 SecurityStatus::Unlocked => {
                     eprintln!(
-                        "Error: Drive {} already has a password lock configured. Use 'change-password' or 'disable-password' instead.",
+                        "Error: Drive {} already has a password lock configured.",
                         target.sg_device
                     );
                     return ExitCode::FAILURE;
                 }
                 SecurityStatus::Locked => {
                     eprintln!(
-                        "Error: Drive {} is currently locked. Unlock it first before modifying password settings.",
+                        "Error: Drive {} is already password-protected and currently locked.",
                         target.sg_device
                     );
                     return ExitCode::FAILURE;

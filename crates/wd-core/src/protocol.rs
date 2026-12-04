@@ -206,7 +206,10 @@ pub enum ProtocolError {
     #[error("Password hint is too long (maximum {MAX_HINT_UTF16_UNITS} UTF-16 code units)")]
     HintTooLong,
 
-    #[error("Drive already has a password lock configured; use change-password instead")]
+    #[error("Password hint cannot contain NUL characters")]
+    InvalidHint,
+
+    #[error("Drive already has a password lock configured")]
     PasswordAlreadySet,
 
     #[error("Drive must be unlocked before modifying password settings")]
@@ -323,6 +326,9 @@ pub fn normalize_and_validate_hint(hint: Option<&str>) -> Result<Option<String>,
     if trimmed.is_empty() {
         return Ok(None);
     }
+    if trimmed.contains('\0') {
+        return Err(ProtocolError::InvalidHint);
+    }
     if trimmed.encode_utf16().count() > MAX_HINT_UTF16_UNITS {
         return Err(ProtocolError::HintTooLong);
     }
@@ -342,6 +348,11 @@ pub fn encode_hsb1_sector(
         return Err(ProtocolError::InvalidResponse(format!(
             "HSB1 salt exceeds {MAX_SALT_UTF16_UNITS} UTF-16 code units"
         )));
+    }
+    if salt_utf16.contains(&0) {
+        return Err(ProtocolError::InvalidResponse(
+            "HSB1 salt cannot contain NUL code units".to_string(),
+        ));
     }
     let normalized_hint = normalize_and_validate_hint(hint)?;
 
@@ -518,6 +529,7 @@ pub(crate) fn send_change_passphrase<T: ScsiTransport>(
     old_hash: Option<&[u8; 32]>,
     new_hash: Option<&[u8; 32]>,
 ) -> Result<(), ProtocolError> {
+    assert!(pwblen == 16 || pwblen == 32, "unsupported pwblen {pwblen}");
     let total_len = 8 + 2 * pwblen;
     let mut payload = Zeroizing::new(Vec::with_capacity(total_len));
     payload.extend_from_slice(&[
@@ -1028,6 +1040,16 @@ mod tests {
         assert!(matches!(
             encode_hsb1_sector(None, 1000, &salt, Some(&too_long_emoji)),
             Err(ProtocolError::HintTooLong)
+        ));
+
+        // Embedded NUL in hint or salt is rejected before writing to disk
+        assert!(matches!(
+            encode_hsb1_sector(None, 1000, &salt, Some("foo\0bar")),
+            Err(ProtocolError::InvalidHint)
+        ));
+        assert!(matches!(
+            encode_hsb1_sector(None, 1000, &[b'W' as u16, 0, b'D' as u16], None),
+            Err(ProtocolError::InvalidResponse(_))
         ));
     }
 

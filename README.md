@@ -99,7 +99,7 @@ wd-unlocker rescan
 
 ## How Non-Root Unlock Works (Security Model)
 
-On Linux, WD's hardware unlock protocol uses vendor-specific SCSI opcodes (`0xC0`, `0xD8`, `0xC1`). The Linux kernel (`drivers/scsi/scsi_ioctl.c`) restricts vendor-specific `SG_IO` opcodes to callers holding `CAP_SYS_RAWIO`, even if the user owns `/dev/sg*`.
+On Linux, WD's hardware unlock protocol uses vendor-specific SCSI opcodes (`0xC0`, `0xD8`, `0xDA`, `0xC1`). The Linux kernel (`drivers/scsi/scsi_ioctl.c`) restricts vendor-specific `SG_IO` opcodes to callers holding `CAP_SYS_RAWIO`, even if the user owns `/dev/sg*`.
 
 To avoid running the GUI as root (`uid=0`) or giving `CAP_SYS_RAWIO` to a large GUI binary:
 
@@ -123,7 +123,7 @@ assets/
 └── icons/hicolor/        # Application icons (16x16 through 512x512 PNG)
 crates/
 ├── wd-core/              # Pure-Rust WD SCSI protocol, SG_IO transport, sysfs detection, IPC
-├── wd-unlocker-helper/   # Minimal CAP_SYS_RAWIO helper (probe & unlock only)
+├── wd-unlocker-helper/   # Minimal CAP_SYS_RAWIO helper (probe, unlock, set_password)
 └── wd-unlocker/          # Unprivileged GUI (eframe/egui) and CLI
 udev/
 └── 70-wd-unlocker.rules  # systemd-logind uaccess rule for WD USB /dev/sg* disks
