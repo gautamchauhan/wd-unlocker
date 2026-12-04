@@ -151,6 +151,20 @@ pub fn parse_sense(buf: &[u8]) -> Option<ScsiSense> {
     }
 }
 
+fn transferred_len(data_len: usize, resid: c_int) -> usize {
+    let resid = resid.max(0) as usize;
+    data_len.saturating_sub(resid)
+}
+
+fn verify_write_transfer(expected: usize, transferred: usize) -> Result<(), ProtocolError> {
+    if transferred != expected {
+        return Err(ProtocolError::InvalidResponse(format!(
+            "SCSI short write ({transferred} of {expected} bytes transferred)"
+        )));
+    }
+    Ok(())
+}
+
 pub struct SgDevice {
     file: File,
     path: String,
@@ -282,8 +296,7 @@ impl SgDevice {
             });
         }
 
-        let resid = hdr.resid.max(0) as usize;
-        Ok(data_len.saturating_sub(resid))
+        Ok(transferred_len(data_len, hdr.resid))
     }
 
     fn execute_with_ua_retry(
@@ -320,13 +333,13 @@ impl ScsiTransport for SgDevice {
     }
 
     fn scsi_write(&mut self, cdb: &[u8], data: &[u8]) -> Result<(), ProtocolError> {
-        self.execute_with_ua_retry(
+        let written = self.execute_with_ua_retry(
             SG_DXFER_TO_DEV,
             cdb,
             data.as_ptr() as *mut c_void,
             data.len(),
         )?;
-        Ok(())
+        verify_write_transfer(data.len(), written)
     }
 }
 
@@ -438,5 +451,47 @@ mod tests {
         assert!(validate_wd_sg_sysfs(&root, "sg0").is_ok());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn transferred_len_and_verify_write_transfer_detect_short_writes() {
+        // Full transfer (resid == 0)
+        assert_eq!(transferred_len(512, 0), 512);
+        assert!(verify_write_transfer(512, transferred_len(512, 0)).is_ok());
+        assert!(verify_write_transfer(0, transferred_len(0, 0)).is_ok());
+
+        // Negative resid clamps to 0 (full length reported)
+        assert_eq!(transferred_len(40, -4), 40);
+        assert!(verify_write_transfer(40, transferred_len(40, -4)).is_ok());
+
+        // Partial write (resid > 0) must be rejected with transferred/expected counts
+        let partial = transferred_len(512, 12);
+        assert_eq!(partial, 500);
+        let err = verify_write_transfer(512, partial).unwrap_err();
+        match err {
+            ProtocolError::InvalidResponse(msg) => {
+                assert!(msg.contains("500"), "unexpected message: {msg}");
+                assert!(msg.contains("512"), "unexpected message: {msg}");
+            }
+            other => panic!("expected InvalidResponse, got {other:?}"),
+        }
+
+        // Complete non-transfer (resid == data_len) and resid > data_len (saturates to 0)
+        assert_eq!(transferred_len(40, 40), 0);
+        assert!(matches!(
+            verify_write_transfer(40, transferred_len(40, 40)),
+            Err(ProtocolError::InvalidResponse(_))
+        ));
+        assert_eq!(transferred_len(40, 100), 0);
+        assert!(matches!(
+            verify_write_transfer(40, transferred_len(40, 100)),
+            Err(ProtocolError::InvalidResponse(_))
+        ));
+
+        // Defensive check: mismatched count above expected is also rejected
+        assert!(matches!(
+            verify_write_transfer(40, 44),
+            Err(ProtocolError::InvalidResponse(_))
+        ));
     }
 }
