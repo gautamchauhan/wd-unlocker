@@ -483,17 +483,7 @@ fn build_preview_drives(mode: PreviewMode) -> Vec<DriveEntry> {
             Some("My favorite mountain trail".to_string()),
             None,
         ),
-        PreviewMode::Unlocked => (
-            SecurityStatus::Unlocked,
-            Some("My favorite mountain trail".to_string()),
-            Some(VolumeInfo {
-                part_name: "sda1".to_string(),
-                label: Some("My Passport".to_string()),
-                fs_type: Some("ntfs".to_string()),
-                mount_point: Some("/media/user/My Passport".to_string()),
-            }),
-        ),
-        PreviewMode::ChangePassword | PreviewMode::DisablePassword => (
+        PreviewMode::Unlocked | PreviewMode::ChangePassword | PreviewMode::DisablePassword => (
             SecurityStatus::Unlocked,
             Some("My favorite mountain trail".to_string()),
             Some(VolumeInfo {
@@ -893,6 +883,7 @@ impl WdUnlockerApp {
         let gen = self.op_gen;
         self.busy = true;
         self.busy_label = "Enabling hardware password lock...".to_string();
+        self.post_unlock_polls.clear();
         self.status_banner = None;
 
         let new_password = Zeroizing::new(self.new_password.as_str().to_string());
@@ -965,6 +956,7 @@ impl WdUnlockerApp {
         let gen = self.op_gen;
         self.busy = true;
         self.busy_label = "Changing hardware password...".to_string();
+        self.post_unlock_polls.clear();
         self.status_banner = None;
 
         let current_password = Zeroizing::new(self.current_password.as_str().to_string());
@@ -1013,6 +1005,7 @@ impl WdUnlockerApp {
         let gen = self.op_gen;
         self.busy = true;
         self.busy_label = "Removing hardware password lock...".to_string();
+        self.post_unlock_polls.clear();
         self.status_banner = None;
 
         let current_password = Zeroizing::new(self.current_password.as_str().to_string());
@@ -1511,7 +1504,10 @@ impl WdUnlockerApp {
             }
         }
 
-        if !self.busy && !self.post_unlock_polls.is_empty() {
+        if !self.busy
+            && self.active_panel == ActivePanel::Main
+            && !self.post_unlock_polls.is_empty()
+        {
             let now = Instant::now();
             if now >= self.post_unlock_polls[0] {
                 self.post_unlock_polls.remove(0);
@@ -2215,7 +2211,7 @@ fn danger_wd_button(
         enabled,
         width,
         Color32::from_rgb(198, 52, 46),
-        Color32::from_rgb(218, 66, 60),
+        Color32::from_rgb(212, 58, 52),
         Color32::from_rgb(168, 40, 36),
         palette,
     )

@@ -231,7 +231,7 @@ pub enum ProtocolError {
     #[error("Password hint cannot contain NUL characters")]
     InvalidHint,
 
-    #[error("Drive already has a password lock configured; use change-password instead")]
+    #[error("Drive already has a password lock configured; use change-password or disable-password instead")]
     PasswordAlreadySet,
 
     #[error("Drive has no password lock configured; use set-password instead")]
