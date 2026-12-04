@@ -2,38 +2,36 @@
 
 ## First Time Setup
 
-1. **Install the application:**
+1. **Ensure Rust (`cargo`) is installed** (if not, install via [rustup.rs](https://rustup.rs/)).
+
+2. **Build and install (one-time setup):**
    ```bash
+   chmod +x install.sh
    ./install.sh
    ```
+   `sudo` is only used once during installation to set up the udev rule and `CAP_SYS_RAWIO` helper.
 
-2. **Launch the application:**
+3. **Launch the application (no sudo needed!):**
    ```bash
-   ./wd_unlocker_gui.py
+   wd-unlocker
    ```
-   Or search for "WD Disk Unlocker" in your applications menu.
+   Or search for **"WD Disk Unlocker"** in your applications menu.
 
-3. **Unlock your disk:**
+4. **Unlock your disk:**
+   - Connect your WD My Passport or My Book drive (click **Refresh** if needed)
    - Enter your WD disk password
-   - Click "Unlock"
-   - Enter your sudo password when prompted
-   - Wait for confirmation
+   - Press **Enter** or click **Unlock**
 
-## That's it! 🎉
+## Command Line Alternative (No Root Needed)
 
-### Troubleshooting
-
-**Can't run the script?**
 ```bash
-chmod +x wd_unlocker_gui.py install.sh
+wd-unlocker list
+wd-unlocker status
+wd-unlocker unlock
 ```
 
-**Need to uninstall?**
+## Uninstall
+
 ```bash
 ./uninstall.sh
-```
-
-**Prefer command line?**
-```bash
-sudo pipx run wdpass -u
 ```

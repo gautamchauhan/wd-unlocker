@@ -1,0 +1,13 @@
+# Grant the locally logged-in user ACL access (via systemd-logind uaccess) to
+# SCSI generic (/dev/sg*) nodes of Western Digital USB external drives so
+# wd-unlocker can unlock them without root privileges.
+#
+# Ordering: filename must sort before /usr/lib/udev/rules.d/73-seat-late.rules
+# so the built-in uaccess rule sees TAG+="uaccess".
+# Parent matching: udev requires all ATTRS{} in one rule to match the same
+# parent device, so USB vendor and SCSI device type are matched in two steps.
+ACTION=="remove", GOTO="wd_unlocker_end"
+SUBSYSTEM!="scsi_generic", GOTO="wd_unlocker_end"
+SUBSYSTEMS=="usb", ATTRS{idVendor}=="1058", ENV{WD_UNLOCKER_USB}="1"
+ENV{WD_UNLOCKER_USB}=="1", SUBSYSTEMS=="scsi", ATTRS{type}=="0", TAG+="uaccess"
+LABEL="wd_unlocker_end"

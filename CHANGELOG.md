@@ -7,6 +7,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-03
+
+### Changed
+- **Complete pure-Rust rewrite** as a Cargo workspace (`wd-core`, `wd-unlocker-helper`,
+  `wd-unlocker`), replacing Python 3, GTK 3, `pipx`, `wdpass`, `py3_sg`, `lsscsi`,
+  and `sg3-utils`.
+- **Non-root disk unlock at runtime:** no `sudo` or `pkexec` password prompts when
+  unlocking drives. One-time `./install.sh` installs a udev `uaccess` rule
+  (`70-wd-unlocker.rules`) for WD USB `/dev/sg*` disks and grants minimal
+  `cap_sys_rawio+ep` to the tiny headless `wd-unlocker-helper` binary while the
+  GUI and CLI run completely unprivileged.
+- Replaced GTK 3 frontend with a pure-Rust `eframe`/`egui` GUI that automatically
+  follows the system light/dark theme on Wayland and X11.
+
+### Added
+- Native CLI subcommands in the same binary (`wd-unlocker list`, `wd-unlocker status`,
+  `wd-unlocker unlock`, `wd-unlocker rescan`, with `--device`, `--password-stdin`,
+  and `--json` support).
+- Automatic post-unlock partition table rescanning via UDisks2
+  (`org.freedesktop.UDisks2.Block.Rescan` over pure-Rust `zbus`), plus a manual
+  **Rescan Drive** button in the GUI when an unlocked drive has unscanned partitions,
+  so unlocked volumes appear immediately in Files without root privileges.
+- Custom vector status icons and WD My Passport hardware illustration rendered via
+  `egui::Painter`, frameless rounded WD-branded window (fixing mismatched light
+  Wayland CSD titlebars under dark mode), single-instance enforcement with
+  focus/refresh signaling, one-click **Open in Files** (mounting via UDisks2 without
+  root), and built-in `--screenshot` / `--preview` / `--theme` capture support.
+- Direct hardware encryption status (`0xC0 0x45`) and cipher reporting, including
+  explicit detection of the 5-attempt lockout state (`0x06`, *unlock blocked*).
+- Display of the drive's stored password hint from Handy Store Block 1 (HSB1).
+- Multi-drive selector in the GUI when more than one WD drive is connected, plus
+  support for WD `My Book` drives alongside `My Passport`.
+- Comprehensive unit test suite covering key derivation vectors, HSB1 parsing,
+  SCSI unlock state machine, sense decoding, sysfs discovery, path validation, and
+  helper JSON IPC.
+
+### Fixed
+- **False-positive unlock on wrong password:** upstream `wdpass` caught SCSI errors
+  and exited with code `0`, causing the old GUI to report *"Device unlocked
+  successfully!"* on every incorrect password. The native SCSI transport now checks
+  SCSI status/sense directly and accurately distinguishes wrong password vs. lockout.
+- **Shell injection and password corruption:** eliminated the temporary bash script
+  (`echo "$password" | wdpass`) run via `pkexec`; passwords containing `"`, `$`,
+  `` ` ``, `\`, `-n`, or Unicode are passed verbatim over a private stdin JSON pipe
+  and zeroized from memory on drop.
+- **128-bit cipher unlock payload length mismatch:** payload now strictly matches
+  the CDB length (`24` bytes for 128-bit ciphers, `40` bytes for 256-bit / FDE).
+- **Broken `sudo -S` fallback and `py3_sg.wdpass` module fallback:** removed along
+  with the subprocess wrapper.
+- **Unescaped markup in status messages:** eliminated GTK Pango markup rendering bugs.
+- **UI race conditions and password hygiene:** disabled Refresh/controls during
+  in-flight operations, added generation-guarded background worker updates, cleared
+  and zeroized the password input immediately on unlock/exit, and replaced the fixed
+  3-second post-unlock timer with bounded non-blocking refresh polling.
+
 ## [0.2.0] - 2026-05-10
 
 ### Added

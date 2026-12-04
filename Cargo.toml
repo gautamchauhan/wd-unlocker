@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/wd-core",
+    "crates/wd-unlocker-helper",
+    "crates/wd-unlocker",
+]
+
+[workspace.package]
+version = "0.3.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.81"

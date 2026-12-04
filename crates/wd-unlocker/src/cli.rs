@@ -1,0 +1,716 @@
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
+use std::path::Path;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+
+use serde::Serialize;
+use wd_core::detect::{detect_wd_drives, DetectedDrive};
+use wd_core::format_size;
+use wd_core::ipc::{probe_drive, unlock_drive, ErrorKind, HelperError, ProbeResult};
+use wd_core::protocol::{SecurityStatus, UnlockOutcome};
+use wd_core::sg::validate_sg_path;
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::udisks;
+
+const MAX_PASSWORD_STDIN_BYTES: usize = 16 * 1024;
+
+// Async-signal-safe storage for restoring terminal ECHO if Ctrl+C (SIGINT) or SIGTERM
+// interrupts interactive password entry.
+static ECHO_SAVED_ACTIVE: AtomicBool = AtomicBool::new(false);
+static ECHO_SAVED_FD: AtomicI32 = AtomicI32::new(-1);
+static mut ECHO_SAVED_TERMIOS: libc::termios = unsafe { std::mem::zeroed() };
+
+extern "C" fn restore_echo_signal_handler(sig: libc::c_int) {
+    if ECHO_SAVED_ACTIVE.swap(false, Ordering::SeqCst) {
+        let fd = ECHO_SAVED_FD.load(Ordering::SeqCst);
+        if fd >= 0 {
+            unsafe {
+                let ptr = std::ptr::addr_of!(ECHO_SAVED_TERMIOS);
+                libc::tcsetattr(fd, libc::TCSANOW, ptr);
+            }
+        }
+    }
+    unsafe {
+        libc::signal(sig, libc::SIG_DFL);
+        libc::raise(sig);
+    }
+}
+
+struct TargetDevice {
+    sg_device: String,
+    block_name: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ListEntryJson {
+    block_device: String,
+    sg_device: Option<String>,
+    model: String,
+    serial: Option<String>,
+    size_sectors: u64,
+    size_human: String,
+    has_partitions: bool,
+    hardware_status: Option<String>,
+    cipher: Option<String>,
+    hint: Option<String>,
+    probe_error: Option<String>,
+}
+
+#[derive(Serialize)]
+struct StatusOutputJson {
+    device: String,
+    status: SecurityStatus,
+    status_display: String,
+    cipher: String,
+    hint: Option<String>,
+}
+
+pub fn run_cli(args: &[String]) -> ExitCode {
+    match args[0].as_str() {
+        "list" => cmd_list(&args[1..]),
+        "status" => cmd_status(&args[1..]),
+        "unlock" => cmd_unlock(&args[1..]),
+        "rescan" => cmd_rescan(&args[1..]),
+        _ => ExitCode::from(2),
+    }
+}
+
+fn cmd_list(args: &[String]) -> ExitCode {
+    let mut json_mode = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json_mode = true,
+            "-h" | "--help" => {
+                println!("Usage: wd-unlocker list [--json]");
+                return ExitCode::SUCCESS;
+            }
+            other => {
+                eprintln!("Unknown option for 'list': {other}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let drives = detect_wd_drives();
+    if drives.is_empty() {
+        if json_mode {
+            println!("[]");
+        } else {
+            println!("No supported Western Digital drives detected.");
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    let mut entries = Vec::with_capacity(drives.len());
+    let mut setup_hint_needed = false;
+
+    for drive in drives {
+        let probe_res = drive.sg_device.as_deref().map(probe_drive);
+        let (hardware_status, cipher, hint, probe_error) = match probe_res {
+            Some(Ok(p)) => (
+                Some(p.status.to_string()),
+                Some(p.cipher.to_string()),
+                p.hint,
+                None,
+            ),
+            Some(Err(e)) => {
+                if matches!(
+                    e.kind,
+                    ErrorKind::PermissionDeniedOpen
+                        | ErrorKind::PermissionDeniedRawIo
+                        | ErrorKind::HelperNotFound
+                ) {
+                    setup_hint_needed = true;
+                }
+                (None, None, None, Some(e.message))
+            }
+            None => (
+                None,
+                None,
+                None,
+                Some("no /dev/sg* node found (is the 'sg' kernel driver loaded?)".to_string()),
+            ),
+        };
+
+        entries.push(ListEntryJson {
+            size_human: format_size(drive.size_sectors),
+            block_device: drive.block_device,
+            sg_device: drive.sg_device,
+            model: drive.model,
+            serial: drive.serial,
+            size_sectors: drive.size_sectors,
+            has_partitions: drive.has_partitions,
+            hardware_status,
+            cipher,
+            hint,
+            probe_error,
+        });
+    }
+
+    if json_mode {
+        match serde_json::to_string_pretty(&entries) {
+            Ok(out) => println!("{out}"),
+            Err(e) => {
+                eprintln!("Serialization error: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    for entry in &entries {
+        let sg_display = entry.sg_device.as_deref().unwrap_or("-");
+        let size_part = if entry.size_human.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", entry.size_human)
+        };
+        let state_str = if let Some(ref st) = entry.hardware_status {
+            if let Some(ref c) = entry.cipher {
+                format!("{st} [{c}]")
+            } else {
+                st.clone()
+            }
+        } else if entry.has_partitions {
+            "Unlocked (sysfs heuristic)".to_string()
+        } else {
+            "Locked (sysfs heuristic)".to_string()
+        };
+        let part_note = if entry.has_partitions {
+            " [partitions ready]"
+        } else {
+            ""
+        };
+
+        println!(
+            "{} [{}]  {}{}  —  {}{}",
+            entry.block_device, sg_display, entry.model, size_part, state_str, part_note
+        );
+        if let Some(ref hint) = entry.hint {
+            println!("    Hint: {hint}");
+        }
+    }
+
+    if setup_hint_needed {
+        eprintln!(
+            "\nNote: Hardware status probe unavailable without permissions. Run ./install.sh once for non-root access."
+        );
+    }
+
+    ExitCode::SUCCESS
+}
+
+fn cmd_status(args: &[String]) -> ExitCode {
+    let mut device_arg: Option<String> = None;
+    let mut json_mode = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-d" | "--device" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("--device requires a path argument (e.g. /dev/sda or /dev/sg0)");
+                    return ExitCode::from(2);
+                }
+                device_arg = Some(args[i].clone());
+            }
+            "--json" => json_mode = true,
+            "-h" | "--help" => {
+                println!("Usage: wd-unlocker status [-d|--device <PATH>] [--json]");
+                return ExitCode::SUCCESS;
+            }
+            other => {
+                eprintln!("Unknown option for 'status': {other}");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+
+    let target = match resolve_target(device_arg.as_deref(), false) {
+        Ok(t) => t,
+        Err(msg) => {
+            eprintln!("Error: {msg}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match probe_drive(&target.sg_device) {
+        Ok(ProbeResult {
+            status,
+            cipher,
+            hint,
+        }) => {
+            if json_mode {
+                let out = StatusOutputJson {
+                    device: target.sg_device,
+                    status,
+                    status_display: status.to_string(),
+                    cipher: cipher.to_string(),
+                    hint,
+                };
+                match serde_json::to_string_pretty(&out) {
+                    Ok(s) => println!("{s}"),
+                    Err(e) => {
+                        eprintln!("Serialization error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                println!("Device:          {}", target.sg_device);
+                println!("Security status: {status}");
+                println!("Encryption type: {cipher}");
+                if let Some(h) = hint {
+                    println!("Password hint:   {h}");
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            print_helper_error(&err);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn cmd_unlock(args: &[String]) -> ExitCode {
+    let mut device_arg: Option<String> = None;
+    let mut password_stdin = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-d" | "--device" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("--device requires a path argument (e.g. /dev/sda or /dev/sg0)");
+                    return ExitCode::from(2);
+                }
+                device_arg = Some(args[i].clone());
+            }
+            "--password-stdin" => password_stdin = true,
+            "-h" | "--help" => {
+                println!("Usage: wd-unlocker unlock [-d|--device <PATH>] [--password-stdin]");
+                return ExitCode::SUCCESS;
+            }
+            other => {
+                eprintln!("Unknown option for 'unlock': {other}");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+
+    let target = match resolve_target(device_arg.as_deref(), true) {
+        Ok(t) => t,
+        Err(msg) => {
+            eprintln!("Error: {msg}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // Fail fast on setup/device errors before prompting interactively, and show hint if locked.
+    if !password_stdin {
+        match probe_drive(&target.sg_device) {
+            Ok(probe) => match probe.status {
+                SecurityStatus::Unlocked | SecurityStatus::NoLock => {
+                    println!(
+                        "Device {} is already unlocked ({}).",
+                        target.sg_device, probe.status
+                    );
+                    rescan_if_needed(target.block_name.as_deref(), false);
+                    return ExitCode::SUCCESS;
+                }
+                SecurityStatus::LockedUnlockBlocked => {
+                    eprintln!(
+                        "Error: Too many failed attempts; unlock is blocked until the drive is unplugged and reconnected."
+                    );
+                    return ExitCode::FAILURE;
+                }
+                _ => {
+                    if let Some(hint) = probe.hint {
+                        println!("Password hint: {hint}");
+                    }
+                }
+            },
+            Err(err)
+                if matches!(
+                    err.kind,
+                    ErrorKind::PermissionDeniedOpen
+                        | ErrorKind::PermissionDeniedRawIo
+                        | ErrorKind::HelperNotFound
+                        | ErrorKind::DeviceNotFound
+                        | ErrorKind::InvalidDevice
+                ) =>
+            {
+                print_helper_error(&err);
+                return ExitCode::FAILURE;
+            }
+            Err(_) => {}
+        }
+    }
+
+    let password = if password_stdin {
+        match read_password_from_stdin() {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("Error reading password from stdin: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        match prompt_password_hidden("Enter WD disk password: ") {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("Error reading password: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    };
+
+    if password.is_empty() {
+        eprintln!("Error: Password cannot be empty.");
+        return ExitCode::FAILURE;
+    }
+
+    match unlock_drive(&target.sg_device, password) {
+        Ok(UnlockOutcome::Unlocked) => {
+            println!("Device unlocked successfully.");
+            rescan_if_needed(target.block_name.as_deref(), true);
+            ExitCode::SUCCESS
+        }
+        Ok(UnlockOutcome::AlreadyUnlocked) => {
+            println!("Device is already unlocked.");
+            rescan_if_needed(target.block_name.as_deref(), false);
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            print_helper_error(&err);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn cmd_rescan(args: &[String]) -> ExitCode {
+    let mut device_arg: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-d" | "--device" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("--device requires a path argument (e.g. /dev/sda or /dev/sg0)");
+                    return ExitCode::from(2);
+                }
+                device_arg = Some(args[i].clone());
+            }
+            "-h" | "--help" => {
+                println!("Usage: wd-unlocker rescan [-d|--device <PATH>]");
+                return ExitCode::SUCCESS;
+            }
+            other => {
+                eprintln!("Unknown option for 'rescan': {other}");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+
+    let target = match resolve_target(device_arg.as_deref(), false) {
+        Ok(t) => t,
+        Err(msg) => {
+            eprintln!("Error: {msg}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let Some(block_name) = target.block_name else {
+        eprintln!(
+            "Error: Could not determine block device (/dev/sdX) for {}",
+            target.sg_device
+        );
+        return ExitCode::FAILURE;
+    };
+
+    match udisks::rescan_after_unlock(&block_name) {
+        Ok(true) => {
+            println!("Rescanned /dev/{block_name}; partitions are now available.");
+            ExitCode::SUCCESS
+        }
+        Ok(false) => {
+            println!("Rescanned /dev/{block_name} via UDisks2.");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("Error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn rescan_if_needed(block_name: Option<&str>, just_unlocked: bool) {
+    let Some(blk) = block_name else {
+        return;
+    };
+    if !just_unlocked && udisks::has_sysfs_partitions(blk) {
+        return;
+    }
+    let res = if just_unlocked {
+        udisks::rescan_after_unlock(blk).map(|_| ())
+    } else {
+        udisks::rescan_block_device(blk)
+    };
+    if let Err(err) = res {
+        eprintln!("Warning: Device is unlocked, but automatic partition rescan failed ({err}).");
+        eprintln!(
+            "         Run `wd-unlocker rescan` or `sudo partprobe /dev/{blk}` if partitions do not appear."
+        );
+    }
+}
+
+fn resolve_target(device_arg: Option<&str>, prefer_locked: bool) -> Result<TargetDevice, String> {
+    if let Some(dev) = device_arg {
+        if dev.starts_with("/dev/sg") {
+            let (sg_name, _) = validate_sg_path(dev).map_err(|e| e.to_string())?;
+            let block_name = find_block_for_sg(&sg_name);
+            return Ok(TargetDevice {
+                sg_device: dev.to_string(),
+                block_name,
+            });
+        }
+        if let Some(block_name) = dev.strip_prefix("/dev/") {
+            udisks::validate_block_name(block_name)?;
+            let sg_dir = Path::new("/sys/block")
+                .join(block_name)
+                .join("device")
+                .join("scsi_generic");
+            if let Ok(entries) = fs::read_dir(&sg_dir) {
+                let mut names: Vec<String> = entries
+                    .flatten()
+                    .filter_map(|e| e.file_name().into_string().ok())
+                    .filter(|n| n.starts_with("sg"))
+                    .collect();
+                names.sort();
+                if let Some(sg) = names.into_iter().next() {
+                    return Ok(TargetDevice {
+                        sg_device: format!("/dev/{sg}"),
+                        block_name: Some(block_name.to_string()),
+                    });
+                }
+            }
+            return Err(format!(
+                "could not map block device '{dev}' to a /dev/sg* SCSI generic node"
+            ));
+        }
+        return Err(format!(
+            "unsupported device path '{dev}' (expected /dev/sdX or /dev/sgN)"
+        ));
+    }
+
+    let drives = detect_wd_drives();
+    if drives.is_empty() {
+        return Err("no supported Western Digital drives detected".to_string());
+    }
+    if drives.len() == 1 {
+        return drive_target(&drives[0]);
+    }
+
+    if prefer_locked {
+        let locked: Vec<&DetectedDrive> = drives.iter().filter(|d| !d.has_partitions).collect();
+        if locked.len() == 1 {
+            return drive_target(locked[0]);
+        }
+    }
+
+    let list: Vec<String> = drives
+        .iter()
+        .map(|d| format!("{} ({})", d.block_device, d.model))
+        .collect();
+    Err(format!(
+        "multiple WD drives detected ({}); specify one with --device",
+        list.join(", ")
+    ))
+}
+
+fn find_block_for_sg(sg_name: &str) -> Option<String> {
+    let block_dir = Path::new("/sys/class/scsi_generic")
+        .join(sg_name)
+        .join("device")
+        .join("block");
+    let entries = fs::read_dir(block_dir).ok()?;
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.starts_with("sd"))
+        .collect();
+    names.sort();
+    names.into_iter().next()
+}
+
+fn drive_target(drive: &DetectedDrive) -> Result<TargetDevice, String> {
+    let sg_device = drive.sg_device.clone().ok_or_else(|| {
+        format!(
+            "no /dev/sg* node found for {} ({}); ensure the Linux 'sg' driver is loaded",
+            drive.block_device, drive.model
+        )
+    })?;
+    Ok(TargetDevice {
+        sg_device,
+        block_name: Some(drive.block_name.clone()),
+    })
+}
+
+fn read_line_zeroized<R: Read>(reader: &mut R) -> io::Result<Zeroizing<String>> {
+    let mut bytes = Zeroizing::new(Vec::with_capacity(256));
+    let mut b = [0u8; 1];
+    loop {
+        match reader.read(&mut b) {
+            Ok(0) => break,
+            Ok(_) => {
+                if b[0] == b'\n' {
+                    break;
+                }
+                if bytes.len() >= MAX_PASSWORD_STDIN_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "password exceeds maximum allowed length",
+                    ));
+                }
+                bytes.push(b[0]);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    if bytes.ends_with(b"\r") {
+        bytes.pop();
+    }
+    let s = String::from_utf8(std::mem::take(&mut *bytes)).map_err(|e| {
+        let mut bad = e.into_bytes();
+        bad.zeroize();
+        io::Error::new(io::ErrorKind::InvalidData, "password is not valid UTF-8")
+    })?;
+    Ok(Zeroizing::new(s))
+}
+
+fn read_password_from_stdin() -> io::Result<Zeroizing<String>> {
+    let mut raw = Zeroizing::new(Vec::with_capacity(256));
+    io::stdin()
+        .lock()
+        .take((MAX_PASSWORD_STDIN_BYTES + 1) as u64)
+        .read_to_end(&mut raw)?;
+    if raw.len() > MAX_PASSWORD_STDIN_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "password input exceeds maximum allowed size",
+        ));
+    }
+    let mut s = Zeroizing::new(String::from_utf8(std::mem::take(&mut *raw)).map_err(|e| {
+        let mut bad = e.into_bytes();
+        bad.zeroize();
+        io::Error::new(io::ErrorKind::InvalidData, "password is not valid UTF-8")
+    })?);
+    strip_trailing_newline(&mut s);
+    Ok(s)
+}
+
+fn strip_trailing_newline(s: &mut Zeroizing<String>) {
+    if s.ends_with('\n') {
+        s.pop();
+        if s.ends_with('\r') {
+            s.pop();
+        }
+    }
+}
+
+struct EchoGuard {
+    fd: libc::c_int,
+    original: libc::termios,
+    prev_sigint: libc::sighandler_t,
+    prev_sigterm: libc::sighandler_t,
+}
+
+impl Drop for EchoGuard {
+    fn drop(&mut self) {
+        ECHO_SAVED_ACTIVE.store(false, Ordering::SeqCst);
+        ECHO_SAVED_FD.store(-1, Ordering::SeqCst);
+        unsafe {
+            libc::tcsetattr(self.fd, libc::TCSANOW, &self.original);
+            libc::signal(libc::SIGINT, self.prev_sigint);
+            libc::signal(libc::SIGTERM, self.prev_sigterm);
+        }
+    }
+}
+
+fn prompt_password_hidden(prompt: &str) -> io::Result<Zeroizing<String>> {
+    let mut tty_file = OpenOptions::new().read(true).write(true).open("/dev/tty");
+    if let Ok(ref mut tty) = tty_file {
+        tty.write_all(prompt.as_bytes())?;
+        tty.flush()?;
+
+        let fd = tty.as_raw_fd();
+        let mut term: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(fd, &mut term) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        // Save termios for async-signal-safe restore on SIGINT/SIGTERM (Ctrl+C).
+        unsafe {
+            ECHO_SAVED_TERMIOS = term;
+        }
+        ECHO_SAVED_FD.store(fd, Ordering::SeqCst);
+        ECHO_SAVED_ACTIVE.store(true, Ordering::SeqCst);
+
+        let handler = restore_echo_signal_handler as *const () as libc::sighandler_t;
+        let prev_sigint = unsafe { libc::signal(libc::SIGINT, handler) };
+        let prev_sigterm = unsafe { libc::signal(libc::SIGTERM, handler) };
+
+        let guard = EchoGuard {
+            fd,
+            original: term,
+            prev_sigint,
+            prev_sigterm,
+        };
+
+        term.c_lflag &= !libc::ECHO;
+        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &term) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        let pw_res = read_line_zeroized(tty);
+        drop(guard);
+        let _ = tty.write_all(b"\n");
+        let _ = tty.flush();
+        return pw_res;
+    }
+
+    // Fallback if /dev/tty is unavailable.
+    let stdin = io::stdin();
+    let mut locked = stdin.lock();
+    read_line_zeroized(&mut locked)
+}
+
+fn print_helper_error(err: &HelperError) {
+    eprintln!("Error: {}", err.message);
+    match err.kind {
+        ErrorKind::PermissionDeniedOpen => {
+            eprintln!(
+                "Hint: Run ./install.sh once to install the udev rule (/etc/udev/rules.d/70-wd-unlocker.rules) for non-root access."
+            );
+        }
+        ErrorKind::PermissionDeniedRawIo => {
+            eprintln!(
+                "Hint: Run ./install.sh once to grant cap_sys_rawio+ep to /usr/local/libexec/wd-unlocker-helper."
+            );
+        }
+        ErrorKind::HelperNotFound => {
+            eprintln!("Hint: Run ./install.sh once to install wd-unlocker-helper.");
+        }
+        _ => {}
+    }
+}
