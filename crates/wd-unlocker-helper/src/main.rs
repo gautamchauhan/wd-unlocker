@@ -31,6 +31,19 @@ fn handle_request(req: HelperRequest) -> HelperResponse {
             },
             Err(err) => HelperResponse::Error(HelperError::from(err)),
         },
+        HelperRequest::SetPassword {
+            sg_device,
+            new_password,
+            hint,
+        } => match SgDevice::open_wd_sg(&sg_device) {
+            Ok(mut dev) => {
+                match protocol::set_password(&mut dev, &new_password, hint.as_deref()) {
+                    Ok(outcome) => HelperResponse::SetPassword { outcome },
+                    Err(err) => HelperResponse::Error(HelperError::from(err)),
+                }
+            }
+            Err(err) => HelperResponse::Error(HelperError::from(err)),
+        },
     }
 }
 

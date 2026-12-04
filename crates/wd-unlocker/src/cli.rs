@@ -8,8 +8,12 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use serde::Serialize;
 use wd_core::detect::{detect_wd_drives, DetectedDrive};
 use wd_core::format_size;
-use wd_core::ipc::{probe_drive, unlock_drive, ErrorKind, HelperError, ProbeResult};
-use wd_core::protocol::{SecurityStatus, UnlockOutcome};
+use wd_core::ipc::{
+    probe_drive, set_drive_password, unlock_drive, ErrorKind, HelperError, ProbeResult,
+};
+use wd_core::protocol::{
+    normalize_and_validate_hint, SecurityStatus, SetPasswordOutcome, UnlockOutcome,
+};
 use wd_core::sg::validate_sg_path;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -73,6 +77,7 @@ pub fn run_cli(args: &[String]) -> ExitCode {
         "list" => cmd_list(&args[1..]),
         "status" => cmd_status(&args[1..]),
         "unlock" => cmd_unlock(&args[1..]),
+        "set-password" => cmd_set_password(&args[1..]),
         "rescan" => cmd_rescan(&args[1..]),
         _ => ExitCode::from(2),
     }
@@ -395,6 +400,180 @@ fn cmd_unlock(args: &[String]) -> ExitCode {
     }
 }
 
+fn cmd_set_password(args: &[String]) -> ExitCode {
+    let mut device_arg: Option<String> = None;
+    let mut hint_arg: Option<String> = None;
+    let mut password_stdin = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-d" | "--device" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("--device requires a path argument (e.g. /dev/sda or /dev/sg0)");
+                    return ExitCode::from(2);
+                }
+                device_arg = Some(args[i].clone());
+            }
+            "--hint" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("--hint requires a text argument");
+                    return ExitCode::from(2);
+                }
+                hint_arg = Some(args[i].clone());
+            }
+            "--password-stdin" => password_stdin = true,
+            "-h" | "--help" => {
+                println!(
+                    "Usage: wd-unlocker set-password [-d|--device <PATH>] [--hint <TEXT>] [--password-stdin]"
+                );
+                return ExitCode::SUCCESS;
+            }
+            other => {
+                eprintln!("Unknown option for 'set-password': {other}");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+
+    let mut normalized_hint = match normalize_and_validate_hint(hint_arg.as_deref()) {
+        Ok(h) => h,
+        Err(err) => {
+            eprintln!("Error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let target = match resolve_target(device_arg.as_deref(), false) {
+        Ok(t) => t,
+        Err(msg) => {
+            eprintln!("Error: {msg}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if !password_stdin {
+        match probe_drive(&target.sg_device) {
+            Ok(probe) => match probe.status {
+                SecurityStatus::NoLock => {
+                    if probe.cipher.password_block_len().is_none() {
+                        eprintln!("Error: Unsupported cipher: {}", probe.cipher);
+                        return ExitCode::FAILURE;
+                    }
+                }
+                SecurityStatus::Unlocked => {
+                    eprintln!(
+                        "Error: Drive {} already has a password lock configured.",
+                        target.sg_device
+                    );
+                    return ExitCode::FAILURE;
+                }
+                SecurityStatus::Locked => {
+                    eprintln!(
+                        "Error: Drive {} is already password-protected and currently locked.",
+                        target.sg_device
+                    );
+                    return ExitCode::FAILURE;
+                }
+                SecurityStatus::LockedUnlockBlocked => {
+                    eprintln!(
+                        "Error: Too many failed attempts; unlock is blocked until the drive is unplugged and reconnected."
+                    );
+                    return ExitCode::FAILURE;
+                }
+                other => {
+                    eprintln!("Error: Unexpected drive security status: {other}");
+                    return ExitCode::FAILURE;
+                }
+            },
+            Err(err)
+                if matches!(
+                    err.kind,
+                    ErrorKind::PermissionDeniedOpen
+                        | ErrorKind::PermissionDeniedRawIo
+                        | ErrorKind::HelperNotFound
+                        | ErrorKind::DeviceNotFound
+                        | ErrorKind::InvalidDevice
+                ) =>
+            {
+                print_helper_error(&err);
+                return ExitCode::FAILURE;
+            }
+            Err(_) => {}
+        }
+    }
+
+    let new_password = if password_stdin {
+        match read_password_from_stdin() {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("Error reading password from stdin: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        let first = match prompt_password_hidden("Enter new WD disk password: ") {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("Error reading password: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if first.is_empty() {
+            eprintln!("Error: Password cannot be empty.");
+            return ExitCode::FAILURE;
+        }
+        let confirm = match prompt_password_hidden("Confirm new WD disk password: ") {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("Error reading password confirmation: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if *first != *confirm {
+            eprintln!("Error: Passwords do not match.");
+            return ExitCode::FAILURE;
+        }
+        if hint_arg.is_none() {
+            match prompt_line_visible("Password hint (optional, press Enter to skip): ") {
+                Ok(raw_hint) => match normalize_and_validate_hint(Some(&raw_hint)) {
+                    Ok(h) => normalized_hint = h,
+                    Err(err) => {
+                        eprintln!("Error: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                Err(e) => {
+                    eprintln!("Error reading password hint: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        first
+    };
+
+    if new_password.is_empty() {
+        eprintln!("Error: Password cannot be empty.");
+        return ExitCode::FAILURE;
+    }
+
+    match set_drive_password(&target.sg_device, new_password, normalized_hint) {
+        Ok(SetPasswordOutcome::PasswordSet) => {
+            println!(
+                "Hardware password lock enabled. The drive remains accessible for this session and will require your password the next time it is reconnected."
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            print_helper_error(&err);
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn cmd_rescan(args: &[String]) -> ExitCode {
     let mut device_arg: Option<String> = None;
 
@@ -693,6 +872,19 @@ fn prompt_password_hidden(prompt: &str) -> io::Result<Zeroizing<String>> {
     let stdin = io::stdin();
     let mut locked = stdin.lock();
     read_line_zeroized(&mut locked)
+}
+
+fn prompt_line_visible(prompt: &str) -> io::Result<String> {
+    if let Ok(mut tty) = OpenOptions::new().read(true).write(true).open("/dev/tty") {
+        tty.write_all(prompt.as_bytes())?;
+        tty.flush()?;
+        let line = read_line_zeroized(&mut tty)?;
+        return Ok(line.as_str().to_string());
+    }
+    let stdin = io::stdin();
+    let mut locked = stdin.lock();
+    let line = read_line_zeroized(&mut locked)?;
+    Ok(line.as_str().to_string())
 }
 
 fn print_helper_error(err: &HelperError) {

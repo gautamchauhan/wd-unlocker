@@ -9,6 +9,11 @@ pub const BLOCK_SIZE: usize = 512;
 pub const STATUS_ALLOC_LEN: usize = 0x30; // 48 bytes
 pub const HSB1_SIGNATURE: [u8; 4] = [0x00, 0x01, 0x44, 0x57];
 pub const MAX_HASH_ITERATIONS: u32 = 10_000_000;
+pub const DEFAULT_HASH_ITERATIONS: u32 = 1000;
+pub const DEFAULT_SALT: &str = "WDC.";
+pub const MAX_SALT_UTF16_UNITS: usize = 4;
+pub const MAX_HINT_UTF16_UNITS: usize = 101;
+const PASS_FLAG_OLD_DEFAULT: u8 = 0x01;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -122,6 +127,12 @@ pub enum UnlockOutcome {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SetPasswordOutcome {
+    PasswordSet,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScsiSense {
     pub sense_key: u8,
     pub asc: u8,
@@ -188,6 +199,24 @@ pub enum ProtocolError {
 
     #[error("Unexpected drive security status: {0}")]
     UnexpectedStatus(SecurityStatus),
+
+    #[error("Password cannot be empty")]
+    PasswordEmpty,
+
+    #[error("Password hint is too long (maximum {MAX_HINT_UTF16_UNITS} UTF-16 code units)")]
+    HintTooLong,
+
+    #[error("Password hint cannot contain NUL characters")]
+    InvalidHint,
+
+    #[error("Drive already has a password lock configured")]
+    PasswordAlreadySet,
+
+    #[error("Drive must be unlocked before modifying password settings")]
+    DriveMustBeUnlocked,
+
+    #[error("Failed to verify Handy Store Block 1 after writing")]
+    Hsb1VerificationFailed,
 }
 
 pub trait ScsiTransport {
@@ -289,7 +318,70 @@ pub fn parse_hsb1(sector: &[u8; BLOCK_SIZE]) -> Result<Hsb1Info, ProtocolError> 
     })
 }
 
-pub fn read_hsb1<T: ScsiTransport>(transport: &mut T) -> Result<Hsb1Info, ProtocolError> {
+pub fn normalize_and_validate_hint(hint: Option<&str>) -> Result<Option<String>, ProtocolError> {
+    let Some(raw) = hint else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.contains('\0') {
+        return Err(ProtocolError::InvalidHint);
+    }
+    if trimmed.encode_utf16().count() > MAX_HINT_UTF16_UNITS {
+        return Err(ProtocolError::HintTooLong);
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+pub fn encode_hsb1_sector(
+    base_sector: Option<&[u8; BLOCK_SIZE]>,
+    iterations: u32,
+    salt_utf16: &[u16],
+    hint: Option<&str>,
+) -> Result<[u8; BLOCK_SIZE], ProtocolError> {
+    if iterations == 0 || iterations > MAX_HASH_ITERATIONS {
+        return Err(ProtocolError::InvalidIterations(iterations));
+    }
+    if salt_utf16.len() > MAX_SALT_UTF16_UNITS {
+        return Err(ProtocolError::InvalidResponse(format!(
+            "HSB1 salt exceeds {MAX_SALT_UTF16_UNITS} UTF-16 code units"
+        )));
+    }
+    if salt_utf16.contains(&0) {
+        return Err(ProtocolError::InvalidResponse(
+            "HSB1 salt cannot contain NUL code units".to_string(),
+        ));
+    }
+    let normalized_hint = normalize_and_validate_hint(hint)?;
+
+    let mut sector = base_sector.copied().unwrap_or([0u8; BLOCK_SIZE]);
+    sector[0..4].copy_from_slice(&HSB1_SIGNATURE);
+    sector[8..12].copy_from_slice(&iterations.to_le_bytes());
+
+    sector[12..20].fill(0);
+    for (i, &u) in salt_utf16.iter().enumerate() {
+        sector[12 + i * 2..14 + i * 2].copy_from_slice(&u.to_le_bytes());
+    }
+
+    sector[24..226].fill(0);
+    if let Some(ref h) = normalized_hint {
+        for (i, u) in h.encode_utf16().enumerate() {
+            sector[24 + i * 2..26 + i * 2].copy_from_slice(&u.to_le_bytes());
+        }
+    }
+
+    let sum = sector[..511]
+        .iter()
+        .fold(0u8, |acc, &b| acc.wrapping_add(b));
+    sector[511] = 0u8.wrapping_sub(sum);
+    Ok(sector)
+}
+
+pub fn read_hsb1_raw<T: ScsiTransport>(
+    transport: &mut T,
+) -> Result<[u8; BLOCK_SIZE], ProtocolError> {
     let page: u32 = 1;
     let page_be = page.to_be_bytes();
     let cdb: [u8; 10] = [
@@ -302,7 +394,24 @@ pub fn read_hsb1<T: ScsiTransport>(transport: &mut T) -> Result<Hsb1Info, Protoc
             "HSB1 short read ({n} bytes, expected {BLOCK_SIZE})"
         )));
     }
+    Ok(sector)
+}
+
+pub fn read_hsb1<T: ScsiTransport>(transport: &mut T) -> Result<Hsb1Info, ProtocolError> {
+    let sector = read_hsb1_raw(transport)?;
     parse_hsb1(&sector)
+}
+
+pub fn write_hsb1_raw<T: ScsiTransport>(
+    transport: &mut T,
+    sector: &[u8; BLOCK_SIZE],
+) -> Result<(), ProtocolError> {
+    let page: u32 = 1;
+    let page_be = page.to_be_bytes();
+    let cdb: [u8; 10] = [
+        0xDA, 0x00, page_be[0], page_be[1], page_be[2], page_be[3], 0x00, 0x00, 0x01, 0x00,
+    ];
+    transport.scsi_write(&cdb, sector)
 }
 
 /// Derive the WD password hash: UTF-16LE(salt || password), hashed with SHA-256 `iterations` times.
@@ -411,6 +520,128 @@ pub fn unlock<T: ScsiTransport>(
         }
         Err(e) => Err(e),
     }
+}
+
+pub(crate) fn send_change_passphrase<T: ScsiTransport>(
+    transport: &mut T,
+    pwblen: usize,
+    flags: u8,
+    old_hash: Option<&[u8; 32]>,
+    new_hash: Option<&[u8; 32]>,
+) -> Result<(), ProtocolError> {
+    assert!(pwblen == 16 || pwblen == 32, "unsupported pwblen {pwblen}");
+    let total_len = 8 + 2 * pwblen;
+    let mut payload = Zeroizing::new(Vec::with_capacity(total_len));
+    payload.extend_from_slice(&[
+        0x45,
+        0x00,
+        0x00,
+        flags,
+        0x00,
+        0x00,
+        ((pwblen >> 8) & 0xFF) as u8,
+        (pwblen & 0xFF) as u8,
+    ]);
+    match old_hash {
+        Some(h) => payload.extend_from_slice(&h[..pwblen]),
+        None => {
+            let new_len = payload.len() + pwblen;
+            payload.resize(new_len, 0u8);
+        }
+    }
+    match new_hash {
+        Some(h) => payload.extend_from_slice(&h[..pwblen]),
+        None => {
+            let new_len = payload.len() + pwblen;
+            payload.resize(new_len, 0u8);
+        }
+    }
+
+    let cdb: [u8; 10] = [
+        0xC1,
+        0xE2,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        ((total_len >> 8) & 0xFF) as u8,
+        (total_len & 0xFF) as u8,
+        0x00,
+    ];
+    transport.scsi_write(&cdb, &payload)
+}
+
+pub fn set_password<T: ScsiTransport>(
+    transport: &mut T,
+    new_password: &str,
+    hint: Option<&str>,
+) -> Result<SetPasswordOutcome, ProtocolError> {
+    if new_password.is_empty() {
+        return Err(ProtocolError::PasswordEmpty);
+    }
+    let normalized_hint = normalize_and_validate_hint(hint)?;
+
+    let status = get_encryption_status(transport)?;
+    match status.security_status {
+        SecurityStatus::NoLock => {}
+        SecurityStatus::Unlocked => return Err(ProtocolError::PasswordAlreadySet),
+        SecurityStatus::Locked => return Err(ProtocolError::DriveMustBeUnlocked),
+        SecurityStatus::LockedUnlockBlocked => return Err(ProtocolError::UnlockBlocked),
+        other => return Err(ProtocolError::UnexpectedStatus(other)),
+    }
+
+    let pwblen = status
+        .cipher_id
+        .password_block_len()
+        .ok_or(ProtocolError::UnsupportedCipher(status.cipher_id))?;
+
+    let raw_hsb1 = read_hsb1_raw(transport)?;
+    let (iterations, salt_utf16) = match parse_hsb1(&raw_hsb1) {
+        Ok(existing) => {
+            let desired = encode_hsb1_sector(
+                Some(&raw_hsb1),
+                existing.iterations,
+                &existing.salt_utf16,
+                normalized_hint.as_deref(),
+            )?;
+            if desired != raw_hsb1 {
+                write_hsb1_raw(transport, &desired)?;
+                let verified = read_hsb1(transport)?;
+                if verified.iterations != existing.iterations
+                    || verified.salt_utf16 != existing.salt_utf16
+                    || verified.hint != normalized_hint
+                {
+                    return Err(ProtocolError::Hsb1VerificationFailed);
+                }
+            }
+            (existing.iterations, existing.salt_utf16)
+        }
+        Err(
+            ProtocolError::InvalidHsb1Checksum
+            | ProtocolError::InvalidHsb1Signature
+            | ProtocolError::InvalidIterations(_),
+        ) => {
+            let iterations = DEFAULT_HASH_ITERATIONS;
+            let salt_utf16: Vec<u16> = DEFAULT_SALT.encode_utf16().collect();
+            let fresh =
+                encode_hsb1_sector(None, iterations, &salt_utf16, normalized_hint.as_deref())?;
+            write_hsb1_raw(transport, &fresh)?;
+            let verified = read_hsb1(transport)?;
+            if verified.iterations != iterations
+                || verified.salt_utf16 != salt_utf16
+                || verified.hint != normalized_hint
+            {
+                return Err(ProtocolError::Hsb1VerificationFailed);
+            }
+            (iterations, salt_utf16)
+        }
+        Err(other) => return Err(other),
+    };
+
+    let new_hash = derive_password_hash(new_password, iterations, &salt_utf16);
+    send_change_passphrase(transport, pwblen, PASS_FLAG_OLD_DEFAULT, None, Some(&new_hash))?;
+    Ok(SetPasswordOutcome::PasswordSet)
 }
 
 pub fn probe<T: ScsiTransport>(
@@ -777,5 +1008,233 @@ mod tests {
         let err = unlock(&mut mock, "anything").unwrap_err();
         assert!(matches!(err, ProtocolError::UnlockBlocked));
         mock.assert_exhausted();
+    }
+
+    #[test]
+    fn encode_hsb1_sector_round_trips_and_validates_hint() {
+        let salt: Vec<u16> = DEFAULT_SALT.encode_utf16().collect();
+        let sector = encode_hsb1_sector(None, 1000, &salt, Some("  mountain trail  ")).unwrap();
+        let parsed = parse_hsb1(&sector).unwrap();
+        assert_eq!(parsed.iterations, 1000);
+        assert_eq!(parsed.salt_utf16, salt);
+        assert_eq!(parsed.hint.as_deref(), Some("mountain trail"));
+
+        // Preserves reserved bytes from base sector while clearing hint
+        let mut base = sector;
+        base[4..8].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+        let updated = encode_hsb1_sector(Some(&base), 1000, &salt, Some("   ")).unwrap();
+        assert_eq!(&updated[4..8], &[0x11, 0x22, 0x33, 0x44]);
+        let parsed2 = parse_hsb1(&updated).unwrap();
+        assert_eq!(parsed2.hint, None);
+
+        // Exactly 101 UTF-16 code units succeeds; 102 fails
+        let ok_hint = "a".repeat(MAX_HINT_UTF16_UNITS);
+        assert!(encode_hsb1_sector(None, 1000, &salt, Some(&ok_hint)).is_ok());
+        let too_long_ascii = "a".repeat(MAX_HINT_UTF16_UNITS + 1);
+        assert!(matches!(
+            encode_hsb1_sector(None, 1000, &salt, Some(&too_long_ascii)),
+            Err(ProtocolError::HintTooLong)
+        ));
+        // Surrogate-pair emoji takes 2 UTF-16 code units each: 51 emojis = 102 code units
+        let too_long_emoji = "🔑".repeat(51);
+        assert!(matches!(
+            encode_hsb1_sector(None, 1000, &salt, Some(&too_long_emoji)),
+            Err(ProtocolError::HintTooLong)
+        ));
+
+        // Embedded NUL in hint or salt is rejected before writing to disk
+        assert!(matches!(
+            encode_hsb1_sector(None, 1000, &salt, Some("foo\0bar")),
+            Err(ProtocolError::InvalidHint)
+        ));
+        assert!(matches!(
+            encode_hsb1_sector(None, 1000, &[b'W' as u16, 0, b'D' as u16], None),
+            Err(ProtocolError::InvalidResponse(_))
+        ));
+    }
+
+    #[test]
+    fn set_password_256bit_initializes_missing_hsb1_verifies_and_sends_c1_e2() {
+        let salt: Vec<u16> = DEFAULT_SALT.encode_utf16().collect();
+        let expected_hsb1 = encode_hsb1_sector(None, 1000, &salt, Some("my hint")).unwrap();
+        let mut mock = MockTransport::new(vec![
+            MockStep::Read {
+                expected_opcode: 0xC0,
+                response: Ok(build_status_bytes(0x00, 0x28)),
+            },
+            MockStep::Read {
+                expected_opcode: 0xD8,
+                response: Ok(vec![0u8; BLOCK_SIZE]),
+            },
+            MockStep::Write {
+                expected_cdb: vec![0xDA, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00],
+                expected_len: BLOCK_SIZE,
+                response: Ok(()),
+            },
+            MockStep::Read {
+                expected_opcode: 0xD8,
+                response: Ok(expected_hsb1.to_vec()),
+            },
+            MockStep::Write {
+                expected_cdb: vec![0xC1, 0xE2, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 72, 0x00],
+                expected_len: 72,
+                response: Ok(()),
+            },
+        ]);
+
+        let outcome = set_password(&mut mock, "hello", Some("my hint")).unwrap();
+        assert_eq!(outcome, SetPasswordOutcome::PasswordSet);
+        mock.assert_exhausted();
+
+        assert_eq!(mock.written_payloads[0], expected_hsb1.to_vec());
+        let c1e2 = &mock.written_payloads[1];
+        assert_eq!(&c1e2[0..8], &[0x45, 0, 0, 0x01, 0, 0, 0, 32]);
+        assert_eq!(&c1e2[8..40], &[0u8; 32]);
+        assert_eq!(
+            to_hex(&c1e2[40..72]),
+            "c5efb66ed4ebdffa82903a0cd75ca7c7a57d3052ecb48a73f53cdda543fd5134"
+        );
+    }
+
+    #[test]
+    fn set_password_128bit_uses_40_byte_payload_matching_cdb() {
+        let existing_hsb1 = build_valid_hsb1(1000, "WDC.", None);
+        let mut mock = MockTransport::new(vec![
+            MockStep::Read {
+                expected_opcode: 0xC0,
+                response: Ok(build_status_bytes(0x00, 0x18)),
+            },
+            MockStep::Read {
+                expected_opcode: 0xD8,
+                response: Ok(existing_hsb1.to_vec()),
+            },
+            MockStep::Write {
+                expected_cdb: vec![0xC1, 0xE2, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 40, 0x00],
+                expected_len: 40,
+                response: Ok(()),
+            },
+        ]);
+
+        let outcome = set_password(&mut mock, "hello", None).unwrap();
+        assert_eq!(outcome, SetPasswordOutcome::PasswordSet);
+        mock.assert_exhausted();
+
+        assert_eq!(mock.written_payloads.len(), 1);
+        let c1e2 = &mock.written_payloads[0];
+        assert_eq!(&c1e2[0..8], &[0x45, 0, 0, 0x01, 0, 0, 0, 16]);
+        assert_eq!(&c1e2[8..24], &[0u8; 16]);
+        assert_eq!(to_hex(&c1e2[24..40]), "c5efb66ed4ebdffa82903a0cd75ca7c7");
+    }
+
+    #[test]
+    fn set_password_updates_hint_on_existing_valid_hsb1_preserving_salt() {
+        let existing = build_valid_hsb1(2500, "ABCD", Some("old stale hint"));
+        let expected_salt: Vec<u16> = "ABCD".encode_utf16().collect();
+        let expected_updated =
+            encode_hsb1_sector(Some(&existing), 2500, &expected_salt, Some("new hint")).unwrap();
+        let expected_hash = derive_password_hash("secret123", 2500, &expected_salt);
+
+        let mut mock = MockTransport::new(vec![
+            MockStep::Read {
+                expected_opcode: 0xC0,
+                response: Ok(build_status_bytes(0x00, 0x30)),
+            },
+            MockStep::Read {
+                expected_opcode: 0xD8,
+                response: Ok(existing.to_vec()),
+            },
+            MockStep::Write {
+                expected_cdb: vec![0xDA, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00],
+                expected_len: BLOCK_SIZE,
+                response: Ok(()),
+            },
+            MockStep::Read {
+                expected_opcode: 0xD8,
+                response: Ok(expected_updated.to_vec()),
+            },
+            MockStep::Write {
+                expected_cdb: vec![0xC1, 0xE2, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 72, 0x00],
+                expected_len: 72,
+                response: Ok(()),
+            },
+        ]);
+
+        let outcome = set_password(&mut mock, "secret123", Some("new hint")).unwrap();
+        assert_eq!(outcome, SetPasswordOutcome::PasswordSet);
+        mock.assert_exhausted();
+
+        assert_eq!(mock.written_payloads[0], expected_updated.to_vec());
+        assert_eq!(&mock.written_payloads[1][40..72], &expected_hash[..]);
+    }
+
+    #[test]
+    fn set_password_aborts_before_c1_e2_if_hsb1_readback_mismatches() {
+        let mut mock = MockTransport::new(vec![
+            MockStep::Read {
+                expected_opcode: 0xC0,
+                response: Ok(build_status_bytes(0x00, 0x28)),
+            },
+            MockStep::Read {
+                expected_opcode: 0xD8,
+                response: Ok(vec![0u8; BLOCK_SIZE]),
+            },
+            MockStep::Write {
+                expected_cdb: vec![0xDA, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00],
+                expected_len: BLOCK_SIZE,
+                response: Ok(()),
+            },
+            MockStep::Read {
+                expected_opcode: 0xD8,
+                // Drive returned mismatched hint on read-back
+                response: Ok(build_valid_hsb1(1000, "WDC.", Some("wrong")).to_vec()),
+            },
+        ]);
+
+        let err = set_password(&mut mock, "hello", Some("expected")).unwrap_err();
+        assert!(matches!(err, ProtocolError::Hsb1VerificationFailed));
+        mock.assert_exhausted();
+    }
+
+    #[test]
+    fn set_password_rejects_empty_password_long_hint_and_invalid_states() {
+        let mut empty_mock = MockTransport::new(vec![]);
+        assert!(matches!(
+            set_password(&mut empty_mock, "", None),
+            Err(ProtocolError::PasswordEmpty)
+        ));
+        let long_hint = "x".repeat(MAX_HINT_UTF16_UNITS + 1);
+        assert!(matches!(
+            set_password(&mut empty_mock, "secret", Some(&long_hint)),
+            Err(ProtocolError::HintTooLong)
+        ));
+
+        for (status_byte, check_err) in [
+            (0x02u8, "already_set"),
+            (0x01u8, "must_unlock"),
+            (0x06u8, "blocked"),
+        ] {
+            let mut mock = MockTransport::new(vec![MockStep::Read {
+                expected_opcode: 0xC0,
+                response: Ok(build_status_bytes(status_byte, 0x28)),
+            }]);
+            let err = set_password(&mut mock, "secret", None).unwrap_err();
+            match check_err {
+                "already_set" => assert!(matches!(err, ProtocolError::PasswordAlreadySet)),
+                "must_unlock" => assert!(matches!(err, ProtocolError::DriveMustBeUnlocked)),
+                "blocked" => assert!(matches!(err, ProtocolError::UnlockBlocked)),
+                _ => unreachable!(),
+            }
+            mock.assert_exhausted();
+        }
+
+        let mut bad_cipher = MockTransport::new(vec![MockStep::Read {
+            expected_opcode: 0xC0,
+            response: Ok(build_status_bytes(0x00, 0xFF)),
+        }]);
+        assert!(matches!(
+            set_password(&mut bad_cipher, "secret", None),
+            Err(ProtocolError::UnsupportedCipher(CipherId::Unknown(0xFF)))
+        ));
+        bad_cipher.assert_exhausted();
     }
 }
