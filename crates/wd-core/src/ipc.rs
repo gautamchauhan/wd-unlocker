@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::protocol::{
-    CipherId, ProtocolError, SecurityStatus, SetPasswordOutcome, UnlockOutcome,
+    ChangePasswordOutcome, CipherId, HintUpdate, ProtocolError, SecurityStatus, SetPasswordOutcome,
+    UnlockOutcome,
 };
 use crate::sg::SgDevice;
 
@@ -51,6 +52,14 @@ pub enum HelperRequest {
         new_password: Zeroizing<String>,
         hint: Option<String>,
     },
+    ChangePassword {
+        sg_device: String,
+        #[serde(with = "serde_zeroizing_string")]
+        current_password: Zeroizing<String>,
+        #[serde(with = "serde_zeroizing_string")]
+        new_password: Zeroizing<String>,
+        hint_update: HintUpdate,
+    },
 }
 
 impl fmt::Debug for HelperRequest {
@@ -73,6 +82,23 @@ impl fmt::Debug for HelperRequest {
                 .field("new_password", &"<redacted>")
                 .field("has_hint", &hint.is_some())
                 .finish(),
+            Self::ChangePassword {
+                sg_device,
+                hint_update,
+                ..
+            } => {
+                let hint_mode = match hint_update {
+                    HintUpdate::Keep => "keep",
+                    HintUpdate::Set(_) => "set",
+                    HintUpdate::Clear => "clear",
+                };
+                f.debug_struct("ChangePassword")
+                    .field("sg_device", sg_device)
+                    .field("current_password", &"<redacted>")
+                    .field("new_password", &"<redacted>")
+                    .field("hint_mode", &hint_mode)
+                    .finish()
+            }
         }
     }
 }
@@ -89,6 +115,7 @@ pub enum ErrorKind {
     UnsupportedCipher,
     InvalidInput,
     PasswordAlreadySet,
+    NoPasswordSet,
     DriveMustBeUnlocked,
     ProtocolError,
     HelperNotFound,
@@ -123,6 +150,7 @@ impl From<ProtocolError> for HelperError {
             | ProtocolError::HintTooLong
             | ProtocolError::InvalidHint => ErrorKind::InvalidInput,
             ProtocolError::PasswordAlreadySet => ErrorKind::PasswordAlreadySet,
+            ProtocolError::NoPasswordSet => ErrorKind::NoPasswordSet,
             ProtocolError::DriveMustBeUnlocked => ErrorKind::DriveMustBeUnlocked,
             _ => ErrorKind::ProtocolError,
         };
@@ -146,6 +174,7 @@ pub enum HelperResponse {
     Probe(ProbeResult),
     Unlock { outcome: UnlockOutcome },
     SetPassword { outcome: SetPasswordOutcome },
+    ChangePassword { outcome: ChangePasswordOutcome },
     Error(HelperError),
 }
 
@@ -365,6 +394,39 @@ pub fn set_drive_password(
     }
 }
 
+pub fn change_drive_password(
+    sg_device: &str,
+    current_password: Zeroizing<String>,
+    new_password: Zeroizing<String>,
+    hint_update: HintUpdate,
+) -> Result<ChangePasswordOutcome, HelperError> {
+    if running_as_root() {
+        let mut dev = SgDevice::open_wd_sg(sg_device)?;
+        let outcome = crate::protocol::change_password(
+            &mut dev,
+            &current_password,
+            &new_password,
+            &hint_update,
+        )?;
+        return Ok(outcome);
+    }
+
+    let req = HelperRequest::ChangePassword {
+        sg_device: sg_device.to_string(),
+        current_password,
+        new_password,
+        hint_update,
+    };
+    match call_helper(&req)? {
+        HelperResponse::ChangePassword { outcome } => Ok(outcome),
+        HelperResponse::Error(err) => Err(err),
+        _ => Err(HelperError {
+            kind: ErrorKind::HelperFailed,
+            message: "unexpected response to change_password request".to_string(),
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -388,6 +450,19 @@ mod tests {
         assert!(!set_dbg.contains("brand-new-secret"));
         assert!(!set_dbg.contains("my hint"));
         assert!(set_dbg.contains("<redacted>"));
+
+        let chg_req = HelperRequest::ChangePassword {
+            sg_device: "/dev/sg0".to_string(),
+            current_password: Zeroizing::new("old-secret-pw".to_string()),
+            new_password: Zeroizing::new("new-secret-pw".to_string()),
+            hint_update: HintUpdate::Set("private-hint-text".to_string()),
+        };
+        let chg_dbg = format!("{chg_req:?}");
+        assert!(!chg_dbg.contains("old-secret-pw"));
+        assert!(!chg_dbg.contains("new-secret-pw"));
+        assert!(!chg_dbg.contains("private-hint-text"));
+        assert!(chg_dbg.contains("<redacted>"));
+        assert!(chg_dbg.contains("set"));
     }
 
     #[test]
@@ -471,5 +546,37 @@ mod tests {
         let srjson = serde_json::to_string(&set_resp).unwrap();
         let srback: HelperResponse = serde_json::from_str(&srjson).unwrap();
         assert_eq!(srback, set_resp);
+
+        let chg_req = HelperRequest::ChangePassword {
+            sg_device: "/dev/sg3".to_string(),
+            current_password: Zeroizing::new("old!\"\\".to_string()),
+            new_password: Zeroizing::new("new!🔑".to_string()),
+            hint_update: HintUpdate::Set("new hint".to_string()),
+        };
+        let cjson = serde_json::to_string(&chg_req).unwrap();
+        let cparsed: HelperRequest = serde_json::from_str(&cjson).unwrap();
+        match cparsed {
+            HelperRequest::ChangePassword {
+                sg_device,
+                current_password,
+                new_password,
+                hint_update,
+            } => {
+                assert_eq!(sg_device, "/dev/sg3");
+                assert_eq!(current_password.as_str(), "old!\"\\");
+                assert_eq!(new_password.as_str(), "new!🔑");
+                assert_eq!(hint_update, HintUpdate::Set("new hint".to_string()));
+            }
+            _ => panic!("expected ChangePassword"),
+        }
+
+        let chg_resp = HelperResponse::ChangePassword {
+            outcome: ChangePasswordOutcome {
+                hint_warning: Some("hint write failed".to_string()),
+            },
+        };
+        let crjson = serde_json::to_string(&chg_resp).unwrap();
+        let crback: HelperResponse = serde_json::from_str(&crjson).unwrap();
+        assert_eq!(crback, chg_resp);
     }
 }

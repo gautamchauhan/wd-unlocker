@@ -44,6 +44,23 @@ fn handle_request(req: HelperRequest) -> HelperResponse {
             }
             Err(err) => HelperResponse::Error(HelperError::from(err)),
         },
+        HelperRequest::ChangePassword {
+            sg_device,
+            current_password,
+            new_password,
+            hint_update,
+        } => match SgDevice::open_wd_sg(&sg_device) {
+            Ok(mut dev) => match protocol::change_password(
+                &mut dev,
+                &current_password,
+                &new_password,
+                &hint_update,
+            ) {
+                Ok(outcome) => HelperResponse::ChangePassword { outcome },
+                Err(err) => HelperResponse::Error(HelperError::from(err)),
+            },
+            Err(err) => HelperResponse::Error(HelperError::from(err)),
+        },
     }
 }
 

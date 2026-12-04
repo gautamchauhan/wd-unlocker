@@ -22,18 +22,21 @@ USAGE:
     wd-unlocker status [OPTIONS]             Query hardware encryption status and hint
     wd-unlocker unlock [OPTIONS]             Unlock a locked WD drive and rescan partitions
     wd-unlocker set-password [OPTIONS]       Set a hardware password lock on an unprotected WD drive
+    wd-unlocker change-password [OPTIONS]    Change the hardware password on an unlocked WD drive
     wd-unlocker rescan [OPTIONS]             Rescan partition table of an unlocked WD drive
 
 CLI OPTIONS:
     -d, --device <PATH>     Target drive (/dev/sdX or /dev/sgN)
-        --hint <TEXT>       Optional password hint (for set-password; max 101 UTF-16 code units)
+        --hint <TEXT>       Optional password hint (set-password/change-password; max 101 UTF-16 units)
+        --clear-hint        Remove the stored password hint (for change-password)
         --password-stdin    Read password from stdin (for unlock/set-password)
+        --passwords-stdin   Read current and new passwords as two lines from stdin (change-password)
         --json              Emit machine-readable JSON output (for list/status)
 
 GUI OPTIONS:
         --theme <dark|light>                 Override system light/dark theme
         --screenshot <FILE.png>              Capture a PNG screenshot of the window and exit
-        --preview <locked|locked-filled|locked-error|unlocked|nolock|set-password|blocked|empty>
+        --preview <locked|locked-filled|locked-error|unlocked|nolock|set-password|change-password|blocked|empty>
                                              Render a preview state (useful with --screenshot)
 
     -h, --help              Print this help message
@@ -61,7 +64,7 @@ fn parse_gui_options(args: &[String]) -> Result<GuiOptions, String> {
                 i += 1;
                 if i >= args.len() {
                     return Err(
-                        "--preview requires a state: locked, locked-filled, locked-error, unlocked, nolock, set-password, blocked, or empty"
+                        "--preview requires a state: locked, locked-filled, locked-error, unlocked, nolock, set-password, change-password, blocked, or empty"
                             .to_string(),
                     );
                 }
@@ -72,11 +75,12 @@ fn parse_gui_options(args: &[String]) -> Result<GuiOptions, String> {
                     "unlocked" => PreviewMode::Unlocked,
                     "nolock" => PreviewMode::NoLock,
                     "set-password" => PreviewMode::SetPassword,
+                    "change-password" => PreviewMode::ChangePassword,
                     "blocked" => PreviewMode::Blocked,
                     "empty" => PreviewMode::Empty,
                     other => {
                         return Err(format!(
-                            "unknown --preview state '{other}' (expected locked, locked-filled, locked-error, unlocked, nolock, set-password, blocked, or empty)"
+                            "unknown --preview state '{other}' (expected locked, locked-filled, locked-error, unlocked, nolock, set-password, change-password, blocked, or empty)"
                         ));
                     }
                 });
@@ -124,7 +128,9 @@ fn main() -> ExitCode {
             println!("wd-unlocker {VERSION}");
             ExitCode::SUCCESS
         }
-        "list" | "status" | "unlock" | "set-password" | "rescan" => cli::run_cli(&args),
+        "list" | "status" | "unlock" | "set-password" | "change-password" | "rescan" => {
+            cli::run_cli(&args)
+        }
         _ => match parse_gui_options(&args) {
             Ok(opts) => match gui::run_gui(opts) {
                 Ok(()) => ExitCode::SUCCESS,

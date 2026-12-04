@@ -13,7 +13,7 @@ This file defines the repository workflow, code standards, and security invarian
 ## Workspace Architecture
 
 - `crates/wd-core` — Pure-Rust Western Digital SCSI encryption protocol (`protocol.rs`), Linux `SG_IO` transport and device validation (`sg.rs`), sysfs drive discovery (`detect.rs`), and helper stdin/stdout JSON IPC (`ipc.rs`).
-- `crates/wd-unlocker-helper` — Minimal headless binary granted `cap_sys_rawio+ep` at install time. Executes only hardcoded WD security SCSI commands (`probe`, `unlock`, `set_password`).
+- `crates/wd-unlocker-helper` — Minimal headless binary granted `cap_sys_rawio+ep` at install time. Executes only hardcoded WD security SCSI commands (`probe`, `unlock`, `set_password`, `change_password`).
 - `crates/wd-unlocker` — Unprivileged `eframe`/`egui` desktop GUI, CLI subcommands, UDisks2 D-Bus partition rescan/mount (`udisks.rs`), and single-instance enforcement (`single_instance.rs`).
 - `udev/70-wd-unlocker.rules` — Grants `TAG+="uaccess"` to WD USB (`idVendor=="1058"`) SCSI disk (`type=="0"`) generic nodes (`/dev/sg*`).
 
