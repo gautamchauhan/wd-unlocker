@@ -86,7 +86,7 @@ fn read_request_from_reader<R: Read>(reader: &mut R) -> Result<HelperRequest, He
 
     if raw.len() > MAX_HELPER_STDIN_BYTES {
         return Err(HelperError {
-            kind: ErrorKind::HelperFailed,
+            kind: ErrorKind::InvalidInput,
             message: "request exceeds maximum allowed size".to_string(),
         });
     }
@@ -189,7 +189,7 @@ mod tests {
         let oversized = vec![b' '; MAX_HELPER_STDIN_BYTES + 1];
         let mut cur_over = Cursor::new(oversized.as_slice());
         let err = read_request_from_reader(&mut cur_over).unwrap_err();
-        assert_eq!(err.kind, ErrorKind::HelperFailed);
+        assert_eq!(err.kind, ErrorKind::InvalidInput);
         assert!(err.message.contains("exceeds maximum allowed size"));
 
         let bad_utf8 = [0xFFu8, 0xFE, 0xFD];

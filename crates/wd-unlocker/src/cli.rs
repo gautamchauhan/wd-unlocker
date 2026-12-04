@@ -1097,11 +1097,13 @@ fn drive_target(drive: &DetectedDrive) -> Result<TargetDevice, String> {
 fn read_line_zeroized<R: Read>(reader: &mut R, label: &str) -> io::Result<Zeroizing<String>> {
     let mut bytes = Zeroizing::new(Vec::with_capacity(256));
     let mut b = [0u8; 1];
+    let mut saw_newline = false;
     loop {
         match reader.read(&mut b) {
             Ok(0) => break,
             Ok(_) => {
                 if b[0] == b'\n' {
+                    saw_newline = true;
                     break;
                 }
                 // Allow one extra byte before '\n' so an exact MAX_PASSWORD_BYTES line
@@ -1118,7 +1120,7 @@ fn read_line_zeroized<R: Read>(reader: &mut R, label: &str) -> io::Result<Zeroiz
             Err(e) => return Err(e),
         }
     }
-    if bytes.ends_with(b"\r") {
+    if saw_newline && bytes.ends_with(b"\r") {
         bytes.pop();
     }
     if bytes.len() > MAX_PASSWORD_BYTES {
@@ -1356,5 +1358,24 @@ mod tests {
 
         let mut cur_second = Cursor::new(format!("{exact}\n{too_long}").into_bytes());
         assert!(read_two_passwords_from_reader(&mut cur_second).is_err());
+
+        // Bare trailing '\r' without '\n' is preserved when within limit and rejected at MAX + 1
+        let mut cur_single_cr = Cursor::new(b"pass\r".as_slice());
+        assert_eq!(
+            read_password_from_reader(&mut cur_single_cr)
+                .unwrap()
+                .as_str(),
+            "pass\r"
+        );
+        let mut cur_single_cr_over = Cursor::new(format!("{exact}\r").into_bytes());
+        assert!(read_password_from_reader(&mut cur_single_cr_over).is_err());
+
+        let mut cur_two_cr = Cursor::new(b"old\nnew\r".as_slice());
+        let (p1_cr, p2_cr) = read_two_passwords_from_reader(&mut cur_two_cr).unwrap();
+        assert_eq!(p1_cr.as_str(), "old");
+        assert_eq!(p2_cr.as_str(), "new\r");
+
+        let mut cur_two_cr_over = Cursor::new(format!("{exact}\n{exact}\r").into_bytes());
+        assert!(read_two_passwords_from_reader(&mut cur_two_cr_over).is_err());
     }
 }

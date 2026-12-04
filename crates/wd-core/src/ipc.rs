@@ -230,12 +230,8 @@ pub fn find_helper_binary() -> Option<PathBuf> {
 }
 
 pub fn call_helper(request: &HelperRequest) -> Result<HelperResponse, HelperError> {
-    let helper_path = find_helper_binary().ok_or_else(|| HelperError {
-        kind: ErrorKind::HelperNotFound,
-        message: "wd-unlocker-helper binary not found; run ./install.sh to install it".to_string(),
-    })?;
-
-    // Serialize before spawning so an error cannot leak an un-reaped child process.
+    // Serialize and validate size before locating/spawning the helper so oversized
+    // requests fail fast with InvalidInput and never leak an un-reaped child process.
     let payload = Zeroizing::new(serde_json::to_string(request).map_err(|e| HelperError {
         kind: ErrorKind::HelperFailed,
         message: format!("failed to serialize helper request: {e}"),
@@ -246,6 +242,11 @@ pub fn call_helper(request: &HelperRequest) -> Result<HelperResponse, HelperErro
             message: "request exceeds maximum allowed size".to_string(),
         });
     }
+
+    let helper_path = find_helper_binary().ok_or_else(|| HelperError {
+        kind: ErrorKind::HelperNotFound,
+        message: "wd-unlocker-helper binary not found; run ./install.sh to install it".to_string(),
+    })?;
 
     let mut child = Command::new(&helper_path)
         .stdin(Stdio::piped())
@@ -720,5 +721,16 @@ mod tests {
                 encoded.len()
             );
         }
+    }
+
+    #[test]
+    fn call_helper_rejects_oversized_request_before_spawning() {
+        let oversized = HelperRequest::Unlock {
+            sg_device: "/dev/sg0".to_string(),
+            password: Zeroizing::new("a".repeat(MAX_HELPER_STDIN_BYTES + 1)),
+        };
+        let err = call_helper(&oversized).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::InvalidInput);
+        assert!(err.message.contains("exceeds maximum allowed size"));
     }
 }
