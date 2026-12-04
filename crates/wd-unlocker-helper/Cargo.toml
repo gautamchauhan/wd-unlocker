@@ -1,0 +1,12 @@
+[package]
+name = "wd-unlocker-helper"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Minimal least-privilege CAP_SYS_RAWIO SCSI helper for wd-unlocker"
+
+[dependencies]
+serde_json = "1"
+wd-core = { path = "../wd-core" }
+zeroize = "1.8"

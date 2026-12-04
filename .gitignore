@@ -1,15 +1,5 @@
-# Python
-__pycache__/
-*.py[cod]
-*$py.class
-*.so
-.Python
-env/
-venv/
-ENV/
-build/
-dist/
-*.egg-info/
+# Rust build artifacts (Cargo.lock is kept tracked for reproducible binary builds)
+/target
 
 # IDE
 .vscode/

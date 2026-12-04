@@ -1,166 +1,139 @@
-# WD Unlocker for Ubuntu
+# WD Unlocker for Linux
 
 ![License](https://img.shields.io/badge/license-MIT-blue.svg)
 ![Platform](https://img.shields.io/badge/platform-Linux-lightgrey.svg)
-![Python](https://img.shields.io/badge/python-3.x-blue.svg)
+![Rust](https://img.shields.io/badge/rust-pure%20rust-orange.svg)
 
-A simple GUI application to unlock Western Digital hard disks on Ubuntu/Linux. This tool provides a user-friendly interface for the `wdpass` utility, eliminating the need for the Windows-only WD Unlocker executable.
+A pure-Rust GUI and CLI application for unlocking hardware-encrypted Western Digital external hard disks (My Passport & My Book) on Linux — **with no root access or sudo prompt required at unlock time** and **no Python, GTK, `pipx`, `wdpass`, `lsscsi`, or `sg3-utils` dependencies**.
 
 ## Features
 
-- 🖥️ Clean and intuitive GTK3 GUI
-- 🔐 Secure password entry with show/hide toggle
-- ⚡ Quick unlock with visual feedback
-- 🐧 Native Linux application
-- 💻 Works on Ubuntu 25.10 and other Linux distributions
+- **Pure-Rust GUI & CLI** (`eframe`/`egui` + native Linux `SG_IO` ioctl) — immune to OS Python upgrades
+- **Non-root disk unlock at runtime** — no `sudo` or `pkexec` password prompts when unlocking drives
+- **Accurate hardware status detection** — queries the drive's actual encryption state (`Locked`, `Unlocked`, `No lock`, `Locked — unlock blocked`) and cipher (`AES-256-XTS`, etc.) via SCSI
+- **Password hint display** — reads and displays the stored Handy Store Block 1 (HSB1) password hint when a drive is locked
+- **Multi-drive support** — detects all connected WD My Passport / My Book drives with a selector in the GUI and `--device` support in the CLI
+- **System theme aware** — handcrafted dark and light themes with a frameless Western Digital hardware UI on Wayland and X11
+- **Single-instance app** — launching the app again focuses and refreshes the existing window instead of opening duplicates
+- **One-click Open in Files** — detects volume label/filesystem via UDisks2 and mounts & opens the unlocked drive directly without root
+- **Memory-safe secret handling** — passwords and derived hashes are never written to temp files, passed via shell/argv, or left unzeroized in memory
 
 ## Prerequisites
 
-- Ubuntu/Debian-based Linux distribution
-- Python 3
-- Sudo access (required for unlocking operations)
+- Linux with the kernel `sg` (SCSI generic) driver (built-in on Ubuntu/Debian/Fedora/Arch)
+- Rust toolchain (`cargo` / `rustc` ≥ 1.81) to build from source
+- `setcap` (`libcap2-bin` on Debian/Ubuntu) and `sudo` **once** during `./install.sh`
 
 ## Installation
 
-### Quick Install
-
-Run the installation script:
+Run the installation script as your **normal user** (do not prefix with `sudo` — the script builds with `cargo` unprivileged and prompts for `sudo` only for the one-time system setup):
 
 ```bash
 chmod +x install.sh
 ./install.sh
 ```
 
-The script will:
-1. Update your package list
-2. Install all required dependencies
-3. Install pipx and the wdpass utility
-4. Set up the GUI application
-5. Create a desktop entry for easy access
+What `./install.sh` does:
+1. Builds release binaries `wd-unlocker` and `wd-unlocker-helper` via `cargo build --release --workspace`
+2. Installs `/usr/local/bin/wd-unlocker` (fully unprivileged GUI + CLI)
+3. Installs `/usr/local/libexec/wd-unlocker-helper` and grants it **`cap_sys_rawio+ep`** only (not setuid root)
+4. Installs `/etc/udev/rules.d/70-wd-unlocker.rules` granting your active desktop user `uaccess` ACL access to WD USB `/dev/sg*` nodes and reloads udev
+5. Creates an Applications menu entry (`~/.local/share/applications/wd-unlocker.desktop`)
 
-### Manual Installation
-
-If you prefer to install manually:
-
-```bash
-# Update system
-sudo apt update
-
-# Install dependencies
-sudo apt install python3 python3-dev python3-pip python3-gi python3-gi-cairo gir1.2-gtk-3.0 lsscsi sg3-utils
-
-# Install pipx
-sudo apt install pipx
-pipx ensurepath
-
-# Install wdpass
-pipx install wdpass
-
-# Make GUI executable
-chmod +x wd_unlocker_gui.py
-```
+> **Note:** If your WD drive was already plugged in before running `./install.sh`, unplug and reconnect it once if you see a permission error so udev applies the `uaccess` ACL.
 
 ## Usage
 
-### Running the Application
+### GUI
 
-**Option 1: From Terminal**
-```bash
-./wd_unlocker_gui.py
-```
-
-**Option 2: From Applications Menu**
-After installation, search for "WD Disk Unlocker" in your applications menu.
-
-### Unlocking Your Disk
-
-1. Launch the application
-2. Enter your WD disk password
-3. Click "Unlock"
-4. Enter your sudo password when prompted
-5. Wait for the success message
-
-## Command Line Alternative
-
-If you prefer using the command line:
+Launch **WD Disk Unlocker** from your Applications menu, or run:
 
 ```bash
-sudo wdpass -u
+wd-unlocker
 ```
+
+1. Connect your WD drive (click **Refresh** if plugged in after launch)
+2. Enter your WD disk password (press **Enter** or click **Unlock**)
+3. No sudo/root prompt — the drive unlocks directly and partitions appear automatically
+
+### Command Line (CLI)
+
+The same `wd-unlocker` binary also replaces `wdpass` on the command line without `sudo`:
+
+```bash
+# List connected WD drives and lock states
+wd-unlocker list
+wd-unlocker list --json
+
+# Query exact hardware encryption status, cipher, and password hint
+wd-unlocker status
+wd-unlocker status --device /dev/sda
+
+# Unlock interactively (hidden password prompt) and rescan partitions
+wd-unlocker unlock
+wd-unlocker unlock --device /dev/sda
+
+# Unlock non-interactively (reads password from stdin)
+printf '%s\n' "$MY_PASSWORD" | wd-unlocker unlock --password-stdin
+
+# Rescan partition table of an already-unlocked drive via UDisks2 (no root needed)
+wd-unlocker rescan
+```
+
+## How Non-Root Unlock Works (Security Model)
+
+On Linux, WD's hardware unlock protocol uses vendor-specific SCSI opcodes (`0xC0`, `0xD8`, `0xC1`). The Linux kernel (`drivers/scsi/scsi_ioctl.c`) restricts vendor-specific `SG_IO` opcodes to callers holding `CAP_SYS_RAWIO`, even if the user owns `/dev/sg*`.
+
+To avoid running the GUI as root (`uid=0`) or giving `CAP_SYS_RAWIO` to a large GUI binary:
+
+1. **`udev/70-wd-unlocker.rules`** (sorted before systemd's `73-seat-late.rules`) grants `TAG+="uaccess"` **only** to SCSI generic (`/dev/sg*`) disk nodes (`type == 0`) attached to Western Digital USB devices (`idVendor == 1058`).
+2. **`wd-unlocker-helper`** is a tiny headless binary (zero GUI/network/shell dependencies) installed with **only** `cap_sys_rawio+ep` — no `uid=0`, no `CAP_DAC_OVERRIDE`, and no `CAP_SYS_ADMIN`:
+   - Because it lacks `CAP_DAC_OVERRIDE`, the kernel's ACLs prevent it from opening non-WD disks (like your system NVMe/SSD).
+   - Before opening any path, it validates `/dev/sg<N>`, checks sysfs (`vendor == "WD"`, `type == "0"`, USB `idVendor == "1058"`), opens with `O_NOFOLLOW | O_CLOEXEC`, and verifies via `fstat` that the descriptor is a character device with SCSI generic major number `21`.
+   - It only speaks the hardcoded WD `probe` (`0xC0 0x45`, `0xD8`) and `unlock` (`0xC1 0xE1`) commands and never accepts arbitrary SCSI CDBs.
+   - Passwords are sent over a private `stdin` pipe as JSON (zeroized on drop) — never via command-line arguments, environment variables, shell interpolation, or temporary files.
+3. **Partition re-enumeration via UDisks2:** Immediately after a successful unlock, the unprivileged `wd-unlocker` binary calls `org.freedesktop.UDisks2.Block.Rescan` over the system D-Bus (pure-Rust `zbus`). On Linux desktops, `org.freedesktop.udisks2.rescan` allows the active local user to trigger a kernel partition table re-read (`BLKRRPART`) without root or password prompts so the unlocked volume appears immediately in Files.
+
+## Workspace Layout
+
+```text
+crates/
+├── wd-core/              # Pure-Rust WD SCSI protocol, SG_IO transport, sysfs detection, IPC
+├── wd-unlocker-helper/   # Minimal CAP_SYS_RAWIO helper (probe & unlock only)
+└── wd-unlocker/          # Unprivileged GUI (eframe/egui) and CLI
+udev/
+└── 70-wd-unlocker.rules  # systemd-logind uaccess rule for WD USB /dev/sg* disks
+```
+
+## Uninstalling
+
+```bash
+./uninstall.sh
+```
+
+This removes `/usr/local/bin/wd-unlocker`, `/usr/local/libexec/wd-unlocker-helper`, `/etc/udev/rules.d/70-wd-unlocker.rules`, and the desktop entry.
 
 ## Troubleshooting
 
-### "wdpass not found" Error
-Ensure pipx is installed and in your PATH:
-```bash
-pipx ensurepath
-source ~/.bashrc
-```
+### Permission denied opening `/dev/sg*`
+- Run `./install.sh` once, then unplug and reconnect your WD drive.
+- Verify the ACL on the drive's `sg` node: `getfacl /dev/sg0` should list your username with `rw-`.
 
-### Permission Denied
-Make sure the script is executable:
-```bash
-chmod +x wd_unlocker_gui.py
-```
+### Missing `CAP_SYS_RAWIO` on `wd-unlocker-helper`
+- Verify capabilities: `getcap /usr/local/libexec/wd-unlocker-helper` should output `cap_sys_rawio=ep`.
+- Re-run `./install.sh` if it is missing.
 
-### GTK Warnings
-Install the required GTK packages:
-```bash
-sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-3.0
-```
+### "Too many failed attempts; unlock is blocked"
+- Western Digital drive firmware locks out further password attempts after 5 consecutive wrong passwords (status `0x06`). Physically unplug the drive from USB and reconnect it to reset the attempt counter.
 
-### Disk Not Detected
-Ensure your WD disk is connected and recognized:
-```bash
-lsscsi
-```
-
-### PEP 668 Error (Ubuntu 23.10+)
-The install script uses pipx to avoid this issue. If you still encounter it, the script will handle it automatically.
-
-## Technical Details
-
-This application is a GTK3-based frontend for the `wdpass` utility from the `py3_sg` package. It uses:
-
-- **Python 3**: Core programming language
-- **GTK 3**: GUI framework
-- **pipx**: Python application installer (isolated environments)
-- **wdpass**: Western Digital password utility
-- **sg3-utils**: SCSI device utilities
-
-## Security Note
-
-- Passwords are handled securely and not stored
-- The application requires sudo access to communicate with disk hardware
-- Always use strong passwords for your WD disks
-
-## Author
-
-**Gautam Chauhan**
-- Email: thisisgautamchauhan@gmail.com
-- GitHub: [@gautam-chauhan](https://github.com/gautam-chauhan)
-
-## Credits
-
-- **wdpass utility**: Part of py3_sg package
-- **GUI Application**: Created for Ubuntu users who need WD disk unlock functionality
+### Drive not detected
+- Check that the kernel sees the disk and `sg` node:
+  ```bash
+  lsblk -o NAME,VENDOR,MODEL,TRAN,SIZE
+  ls -l /dev/sg*
+  ```
+- If `/dev/sg*` does not exist, load the SCSI generic module: `sudo modprobe sg`.
 
 ## License
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
-
-## Contributing
-
-Contributions are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) for details on our code of conduct and the process for submitting pull requests.
-
-## Support
-
-For issues with:
-- **GUI Application**: Open an issue in this repository
-- **wdpass utility**: Refer to the py3_sg documentation
-- **WD Hardware**: Contact Western Digital support
-
-## Acknowledgments
-
-- Thanks to all contributors who help improve this project
-- Inspired by the need for a native Linux solution for WD disk unlocking
+This project is licensed under the MIT License — see [LICENSE](LICENSE) for details.

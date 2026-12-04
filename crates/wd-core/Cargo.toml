@@ -1,0 +1,15 @@
+[package]
+name = "wd-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Pure-Rust Western Digital hardware encryption protocol, Linux SG_IO transport, and sysfs detection"
+
+[dependencies]
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+zeroize = { version = "1.8", features = ["derive"] }

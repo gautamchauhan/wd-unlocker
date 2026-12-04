@@ -1,0 +1,2560 @@
+use std::fs::{self, File};
+use std::io::BufWriter;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{
+    self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Pos2, Rect,
+    RichText, Sense, Stroke, StrokeKind, Vec2,
+};
+use wd_core::detect::{detect_wd_drives, DetectedDrive};
+use wd_core::format_size;
+use wd_core::ipc::{probe_drive, unlock_drive, ErrorKind, HelperError, ProbeResult};
+use wd_core::protocol::{CipherId, SecurityStatus, UnlockOutcome};
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::single_instance::{self, InstanceAcquire, SingleInstanceGuard};
+use crate::udisks::{self, VolumeInfo};
+use crate::VERSION;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewMode {
+    Locked,
+    LockedFilled,
+    LockedError,
+    Unlocked,
+    Blocked,
+    Empty,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThemeOverride {
+    Dark,
+    Light,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct GuiOptions {
+    pub screenshot_path: Option<PathBuf>,
+    pub preview: Option<PreviewMode>,
+    pub theme: Option<ThemeOverride>,
+}
+
+#[derive(Debug, Clone)]
+enum SetupIssue {
+    HelperNotFound,
+    OpenDenied,
+    RawIoDenied,
+}
+
+#[derive(Debug, Clone)]
+enum DriveProbeState {
+    Hardware(ProbeResult),
+    SysfsFallback {
+        likely_unlocked: bool,
+        setup_issue: Option<SetupIssue>,
+    },
+    NoSgDevice,
+}
+
+#[derive(Debug, Clone)]
+struct DriveEntry {
+    drive: DetectedDrive,
+    probe: DriveProbeState,
+    volume: Option<VolumeInfo>,
+}
+
+impl DriveEntry {
+    fn is_locked(&self) -> bool {
+        match &self.probe {
+            DriveProbeState::Hardware(p) => p.status == SecurityStatus::Locked,
+            DriveProbeState::SysfsFallback {
+                likely_unlocked, ..
+            } => !*likely_unlocked,
+            DriveProbeState::NoSgDevice => !self.drive.has_partitions,
+        }
+    }
+
+    fn is_unlocked(&self) -> bool {
+        match &self.probe {
+            DriveProbeState::Hardware(p) => {
+                matches!(p.status, SecurityStatus::Unlocked | SecurityStatus::NoLock)
+            }
+            DriveProbeState::SysfsFallback {
+                likely_unlocked, ..
+            } => *likely_unlocked,
+            DriveProbeState::NoSgDevice => self.drive.has_partitions,
+        }
+    }
+
+    fn is_blocked(&self) -> bool {
+        matches!(
+            &self.probe,
+            DriveProbeState::Hardware(p) if p.status == SecurityStatus::LockedUnlockBlocked
+        )
+    }
+
+    fn hint(&self) -> Option<&str> {
+        match &self.probe {
+            DriveProbeState::Hardware(p) => p.hint.as_deref(),
+            _ => None,
+        }
+    }
+
+    fn cipher_label(&self) -> Option<String> {
+        match &self.probe {
+            DriveProbeState::Hardware(p) => Some(p.cipher.to_string()),
+            _ => None,
+        }
+    }
+
+    fn setup_issue(&self) -> Option<&SetupIssue> {
+        match &self.probe {
+            DriveProbeState::SysfsFallback { setup_issue, .. } => setup_issue.as_ref(),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StatusTone {
+    Info,
+    Success,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StatusIcon {
+    Check,
+    Cross,
+    Lock,
+    Info,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ButtonIcon {
+    Unlock,
+    Folder,
+    Scan,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DriveVisualState {
+    Locked,
+    Unlocked,
+    Blocked,
+    Empty,
+}
+
+struct WdPalette {
+    dark: bool,
+    bg: Color32,
+    window_border: Color32,
+    header_bg: Color32,
+    header_fg: Color32,
+    header_sub: Color32,
+    header_btn_hover: Color32,
+    card_bg: Color32,
+    card_border: Color32,
+    recessed_bg: Color32,
+    chip_bg: Color32,
+    input_bg: Color32,
+    input_border: Color32,
+    input_focus: Color32,
+    wd_blue: Color32,
+    wd_blue_hover: Color32,
+    wd_blue_disabled: Color32,
+    wd_blue_disabled_border: Color32,
+    secondary_bg: Color32,
+    secondary_hover: Color32,
+    text_primary: Color32,
+    text_secondary: Color32,
+    text_muted: Color32,
+    divider: Color32,
+    success: Color32,
+    success_bg: Color32,
+    warn: Color32,
+    warn_bg: Color32,
+    error: Color32,
+    error_bg: Color32,
+    info: Color32,
+    info_bg: Color32,
+}
+
+impl WdPalette {
+    fn for_mode(dark: bool) -> Self {
+        if dark {
+            Self {
+                dark: true,
+                bg: Color32::from_rgb(12, 17, 24),
+                window_border: Color32::from_rgb(38, 52, 72),
+                header_bg: Color32::from_rgb(17, 25, 37),
+                header_fg: Color32::from_rgb(242, 246, 252),
+                header_sub: Color32::from_rgb(88, 172, 255),
+                header_btn_hover: Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+                card_bg: Color32::from_rgb(20, 29, 42),
+                card_border: Color32::from_rgb(36, 51, 73),
+                recessed_bg: Color32::from_rgb(15, 22, 32),
+                chip_bg: Color32::from_rgb(26, 37, 54),
+                input_bg: Color32::from_rgb(10, 15, 22),
+                input_border: Color32::from_rgb(44, 60, 86),
+                input_focus: Color32::from_rgb(46, 144, 240),
+                wd_blue: Color32::from_rgb(0, 106, 184),
+                wd_blue_hover: Color32::from_rgb(16, 126, 212),
+                wd_blue_disabled: Color32::from_rgb(22, 36, 54),
+                wd_blue_disabled_border: Color32::from_rgb(38, 58, 84),
+                secondary_bg: Color32::from_rgb(26, 37, 54),
+                secondary_hover: Color32::from_rgb(36, 50, 72),
+                text_primary: Color32::from_rgb(240, 245, 252),
+                text_secondary: Color32::from_rgb(154, 170, 194),
+                text_muted: Color32::from_rgb(104, 120, 145),
+                divider: Color32::from_rgb(30, 42, 60),
+                success: Color32::from_rgb(48, 212, 124),
+                success_bg: Color32::from_rgba_unmultiplied(48, 212, 124, 24),
+                warn: Color32::from_rgb(245, 176, 65),
+                warn_bg: Color32::from_rgba_unmultiplied(245, 176, 65, 26),
+                error: Color32::from_rgb(242, 102, 92),
+                error_bg: Color32::from_rgba_unmultiplied(242, 102, 92, 26),
+                info: Color32::from_rgb(80, 166, 255),
+                info_bg: Color32::from_rgba_unmultiplied(80, 166, 255, 24),
+            }
+        } else {
+            Self {
+                dark: false,
+                bg: Color32::from_rgb(243, 246, 251),
+                window_border: Color32::from_rgb(196, 209, 226),
+                header_bg: Color32::from_rgb(0, 74, 140),
+                header_fg: Color32::WHITE,
+                header_sub: Color32::from_rgb(184, 222, 255),
+                header_btn_hover: Color32::from_rgba_unmultiplied(255, 255, 255, 34),
+                card_bg: Color32::WHITE,
+                card_border: Color32::from_rgb(213, 223, 236),
+                recessed_bg: Color32::from_rgb(237, 242, 249),
+                chip_bg: Color32::from_rgb(236, 242, 250),
+                input_bg: Color32::from_rgb(252, 253, 255),
+                input_border: Color32::from_rgb(190, 204, 222),
+                input_focus: Color32::from_rgb(0, 103, 179),
+                wd_blue: Color32::from_rgb(0, 96, 172),
+                wd_blue_hover: Color32::from_rgb(0, 114, 202),
+                wd_blue_disabled: Color32::from_rgb(218, 228, 240),
+                wd_blue_disabled_border: Color32::from_rgb(194, 208, 224),
+                secondary_bg: Color32::from_rgb(229, 236, 245),
+                secondary_hover: Color32::from_rgb(215, 225, 238),
+                text_primary: Color32::from_rgb(16, 26, 42),
+                text_secondary: Color32::from_rgb(72, 89, 114),
+                text_muted: Color32::from_rgb(116, 132, 156),
+                divider: Color32::from_rgb(216, 225, 237),
+                success: Color32::from_rgb(18, 138, 75),
+                success_bg: Color32::from_rgba_unmultiplied(18, 138, 75, 20),
+                warn: Color32::from_rgb(184, 108, 0),
+                warn_bg: Color32::from_rgba_unmultiplied(184, 108, 0, 22),
+                error: Color32::from_rgb(202, 50, 42),
+                error_bg: Color32::from_rgba_unmultiplied(202, 50, 42, 20),
+                info: Color32::from_rgb(0, 94, 168),
+                info_bg: Color32::from_rgba_unmultiplied(0, 94, 168, 18),
+            }
+        }
+    }
+}
+
+enum WorkerMsg {
+    Activate,
+    Refreshed {
+        gen: u64,
+        drives: Vec<DriveEntry>,
+        clear_banner: bool,
+    },
+    UnlockFinished {
+        gen: u64,
+        result: Result<UnlockOutcome, HelperError>,
+        rescan_warning: Option<String>,
+    },
+    RescanFinished {
+        gen: u64,
+        result: Result<bool, String>,
+    },
+    OpenFilesFinished {
+        gen: u64,
+        result: Result<String, String>,
+    },
+}
+
+struct WdUnlockerApp {
+    drives: Vec<DriveEntry>,
+    selected_idx: usize,
+    password: Zeroizing<String>,
+    show_password: bool,
+    focus_password_next_frame: bool,
+    hide_form_until_unlocked: bool,
+    status_banner: Option<(StatusTone, String)>,
+    busy: bool,
+    busy_label: String,
+    post_unlock_polls: Vec<Instant>,
+    op_gen: u64,
+    tx: Sender<WorkerMsg>,
+    rx: Receiver<WorkerMsg>,
+    _instance_guard: Option<SingleInstanceGuard>,
+    preview_mode: Option<PreviewMode>,
+    theme_override: Option<ThemeOverride>,
+    screenshot_target: Option<PathBuf>,
+    screenshot_requested: bool,
+    settled_frames: u32,
+}
+
+impl Drop for WdUnlockerApp {
+    fn drop(&mut self) {
+        self.password.zeroize();
+    }
+}
+
+fn bold_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("bold".into()))
+}
+
+fn regular_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Proportional)
+}
+
+fn mono_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Monospace)
+}
+
+fn load_first_existing(paths: &[&str]) -> Option<Vec<u8>> {
+    for p in paths {
+        if let Ok(bytes) = fs::read(p) {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+fn setup_fonts(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+
+    let regular_bytes = load_first_existing(&[
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ]);
+    let bold_bytes = load_first_existing(&[
+        "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+        "/usr/share/fonts/noto/NotoSans-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    ]);
+    let mono_bytes = load_first_existing(&[
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+    ]);
+
+    if let Some(bytes) = regular_bytes {
+        fonts
+            .font_data
+            .insert("wd_regular".to_owned(), Arc::new(FontData::from_owned(bytes)));
+        fonts
+            .families
+            .entry(FontFamily::Proportional)
+            .or_default()
+            .insert(0, "wd_regular".to_owned());
+    }
+
+    let mut bold_chain = Vec::new();
+    if let Some(bytes) = bold_bytes {
+        fonts
+            .font_data
+            .insert("wd_bold".to_owned(), Arc::new(FontData::from_owned(bytes)));
+        bold_chain.push("wd_bold".to_owned());
+    }
+    if let Some(prop) = fonts.families.get(&FontFamily::Proportional) {
+        bold_chain.extend(prop.iter().cloned());
+    }
+    fonts
+        .families
+        .insert(FontFamily::Name("bold".into()), bold_chain);
+
+    if let Some(bytes) = mono_bytes {
+        fonts
+            .font_data
+            .insert("wd_mono".to_owned(), Arc::new(FontData::from_owned(bytes)));
+        fonts
+            .families
+            .entry(FontFamily::Monospace)
+            .or_default()
+            .insert(0, "wd_mono".to_owned());
+    }
+
+    ctx.set_fonts(fonts);
+}
+
+fn build_preview_drives(mode: PreviewMode) -> Vec<DriveEntry> {
+    if mode == PreviewMode::Empty {
+        return Vec::new();
+    }
+    let unlocked = mode == PreviewMode::Unlocked;
+    let drive = DetectedDrive {
+        block_device: "/dev/sda".to_string(),
+        block_name: "sda".to_string(),
+        sg_device: Some("/dev/sg0".to_string()),
+        model: "My Passport 25E2".to_string(),
+        serial: Some("575841314536364141554450".to_string()),
+        size_sectors: 3_906_963_456,
+        usb_vid: Some("1058".to_string()),
+        usb_pid: Some("25e2".to_string()),
+        has_partitions: unlocked,
+    };
+
+    let (status, hint, volume) = match mode {
+        PreviewMode::Locked | PreviewMode::LockedFilled | PreviewMode::LockedError => (
+            SecurityStatus::Locked,
+            Some("My favorite mountain trail".to_string()),
+            None,
+        ),
+        PreviewMode::Unlocked => (
+            SecurityStatus::Unlocked,
+            None,
+            Some(VolumeInfo {
+                part_name: "sda1".to_string(),
+                label: Some("CHAUHAN".to_string()),
+                fs_type: Some("ntfs".to_string()),
+                mount_point: Some("/media/user/CHAUHAN".to_string()),
+            }),
+        ),
+        PreviewMode::Blocked => (SecurityStatus::LockedUnlockBlocked, None, None),
+        PreviewMode::Empty => unreachable!(),
+    };
+
+    vec![DriveEntry {
+        drive,
+        probe: DriveProbeState::Hardware(ProbeResult {
+            status,
+            cipher: CipherId::FullDiskEncryption,
+            hint,
+        }),
+        volume,
+    }]
+}
+
+fn save_screenshot_png(path: &Path, image: &egui::ColorImage) -> Result<(), String> {
+    let width = image.size[0] as u32;
+    let height = image.size[1] as u32;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("create_dir_all: {e}"))?;
+        }
+    }
+    let file = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
+    let mut encoder = png::Encoder::new(BufWriter::new(file), width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder
+        .write_header()
+        .map_err(|e| format!("png header: {e}"))?;
+    let mut rgba = Vec::with_capacity(image.pixels.len() * 4);
+    for px in &image.pixels {
+        rgba.extend_from_slice(&px.to_array());
+    }
+    writer
+        .write_image_data(&rgba)
+        .map_err(|e| format!("png data: {e}"))?;
+    Ok(())
+}
+
+impl WdUnlockerApp {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        opts: GuiOptions,
+        mut guard: Option<SingleInstanceGuard>,
+    ) -> Self {
+        setup_fonts(&cc.egui_ctx);
+
+        if let Some(theme) = opts.theme {
+            match theme {
+                ThemeOverride::Dark => cc.egui_ctx.set_theme(egui::Theme::Dark),
+                ThemeOverride::Light => cc.egui_ctx.set_theme(egui::Theme::Light),
+            }
+        }
+
+        let (tx, rx) = mpsc::channel();
+        if let Some(ref mut g) = guard {
+            let tx_act = tx.clone();
+            let ctx_act = cc.egui_ctx.clone();
+            g.spawn_listener(move || {
+                let _ = tx_act.send(WorkerMsg::Activate);
+                ctx_act.request_repaint();
+            });
+        }
+
+        let initial_password = if matches!(
+            opts.preview,
+            Some(PreviewMode::LockedFilled | PreviewMode::LockedError)
+        ) {
+            Zeroizing::new("preview-pass".to_string())
+        } else {
+            Zeroizing::new(String::new())
+        };
+        let initial_banner = if opts.preview == Some(PreviewMode::LockedError) {
+            Some((
+                StatusTone::Error,
+                "Incorrect password. Please try again.".to_string(),
+            ))
+        } else {
+            None
+        };
+
+        let mut app = Self {
+            drives: Vec::new(),
+            selected_idx: 0,
+            password: initial_password,
+            show_password: false,
+            focus_password_next_frame: true,
+            hide_form_until_unlocked: false,
+            status_banner: initial_banner,
+            busy: false,
+            busy_label: String::new(),
+            post_unlock_polls: Vec::new(),
+            op_gen: 0,
+            tx,
+            rx,
+            _instance_guard: guard,
+            preview_mode: opts.preview,
+            theme_override: opts.theme,
+            screenshot_target: opts.screenshot_path,
+            screenshot_requested: false,
+            settled_frames: 0,
+        };
+
+        if let Some(mode) = opts.preview {
+            app.drives = build_preview_drives(mode);
+            app.focus_password_next_frame = false;
+        } else {
+            app.start_refresh(&cc.egui_ctx, true);
+        }
+
+        app
+    }
+
+    fn selected_drive(&self) -> Option<&DriveEntry> {
+        self.drives.get(self.selected_idx)
+    }
+
+    fn start_refresh(&mut self, ctx: &egui::Context, clear_banner: bool) {
+        if let Some(mode) = self.preview_mode {
+            self.drives = build_preview_drives(mode);
+            if clear_banner {
+                self.status_banner = None;
+            }
+            return;
+        }
+
+        self.op_gen = self.op_gen.wrapping_add(1);
+        let gen = self.op_gen;
+        self.busy = true;
+        self.busy_label = "Scanning for WD drives...".to_string();
+        if clear_banner {
+            self.status_banner = None;
+            self.post_unlock_polls.clear();
+            self.hide_form_until_unlocked = false;
+        }
+
+        let tx = self.tx.clone();
+        let ctx_clone = ctx.clone();
+        std::thread::spawn(move || {
+            let detected = detect_wd_drives();
+            let mut entries: Vec<DriveEntry> = detected
+                .into_iter()
+                .map(|drive| {
+                    let probe = match drive.sg_device.as_deref() {
+                        Some(sg) => match probe_drive(sg) {
+                            Ok(res) => DriveProbeState::Hardware(res),
+                            Err(err) => {
+                                let setup_issue = match err.kind {
+                                    ErrorKind::HelperNotFound => Some(SetupIssue::HelperNotFound),
+                                    ErrorKind::PermissionDeniedOpen => Some(SetupIssue::OpenDenied),
+                                    ErrorKind::PermissionDeniedRawIo => {
+                                        Some(SetupIssue::RawIoDenied)
+                                    }
+                                    _ => None,
+                                };
+                                DriveProbeState::SysfsFallback {
+                                    likely_unlocked: drive.has_partitions,
+                                    setup_issue,
+                                }
+                            }
+                        },
+                        None => DriveProbeState::NoSgDevice,
+                    };
+                    let volume = if drive.has_partitions {
+                        udisks::query_primary_volume(&drive.block_name)
+                    } else {
+                        None
+                    };
+                    DriveEntry {
+                        drive,
+                        probe,
+                        volume,
+                    }
+                })
+                .collect();
+
+            entries.sort_by(|a, b| {
+                let rank = |e: &DriveEntry| {
+                    if e.is_locked() {
+                        0u8
+                    } else if e.is_blocked() {
+                        1u8
+                    } else {
+                        2u8
+                    }
+                };
+                rank(a)
+                    .cmp(&rank(b))
+                    .then_with(|| a.drive.block_name.cmp(&b.drive.block_name))
+            });
+
+            let _ = tx.send(WorkerMsg::Refreshed {
+                gen,
+                drives: entries,
+                clear_banner,
+            });
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn start_unlock(&mut self, ctx: &egui::Context) {
+        if self.busy || self.preview_mode.is_some() {
+            return;
+        }
+        if self.password.is_empty() {
+            self.status_banner = Some((StatusTone::Error, "Please enter your password.".to_string()));
+            return;
+        }
+        let Some(entry) = self.selected_drive() else {
+            self.status_banner = Some((StatusTone::Error, "No WD drive selected.".to_string()));
+            return;
+        };
+        let Some(sg_device) = entry.drive.sg_device.clone() else {
+            self.status_banner = Some((
+                StatusTone::Error,
+                "No /dev/sg* SCSI generic node found for this drive.".to_string(),
+            ));
+            return;
+        };
+        let block_name = entry.drive.block_name.clone();
+
+        self.op_gen = self.op_gen.wrapping_add(1);
+        let gen = self.op_gen;
+        self.busy = true;
+        self.busy_label = "Unlocking drive & scanning volume...".to_string();
+        self.post_unlock_polls.clear();
+        self.status_banner = None;
+
+        let password = Zeroizing::new(self.password.as_str().to_string());
+        let tx = self.tx.clone();
+        let ctx_clone = ctx.clone();
+
+        std::thread::spawn(move || {
+            let result = unlock_drive(&sg_device, password);
+            let rescan_warning = match &result {
+                Ok(UnlockOutcome::Unlocked) => udisks::rescan_after_unlock(&block_name).err(),
+                Ok(UnlockOutcome::AlreadyUnlocked) if !udisks::has_sysfs_partitions(&block_name) => {
+                    udisks::rescan_after_unlock(&block_name).err()
+                }
+                _ => None,
+            };
+            let _ = tx.send(WorkerMsg::UnlockFinished {
+                gen,
+                result,
+                rescan_warning,
+            });
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn start_rescan(&mut self, ctx: &egui::Context) {
+        if self.busy || self.preview_mode.is_some() {
+            return;
+        }
+        let Some(entry) = self.selected_drive() else {
+            return;
+        };
+        let block_name = entry.drive.block_name.clone();
+
+        self.op_gen = self.op_gen.wrapping_add(1);
+        let gen = self.op_gen;
+        self.busy = true;
+        self.busy_label = format!("Rescanning /dev/{block_name} via UDisks2...");
+        self.post_unlock_polls.clear();
+        self.status_banner = None;
+
+        let tx = self.tx.clone();
+        let ctx_clone = ctx.clone();
+        std::thread::spawn(move || {
+            let result = udisks::rescan_after_unlock(&block_name);
+            let _ = tx.send(WorkerMsg::RescanFinished { gen, result });
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn start_open_files(&mut self, ctx: &egui::Context, part_name: String) {
+        if self.busy || self.preview_mode.is_some() {
+            return;
+        }
+
+        self.op_gen = self.op_gen.wrapping_add(1);
+        let gen = self.op_gen;
+        self.busy = true;
+        self.busy_label = "Opening drive in Files...".to_string();
+        self.status_banner = None;
+
+        let tx = self.tx.clone();
+        let ctx_clone = ctx.clone();
+        std::thread::spawn(move || {
+            let result = udisks::mount_and_get_path(&part_name).and_then(|path| {
+                udisks::open_in_files(&path)?;
+                Ok(path)
+            });
+            let _ = tx.send(WorkerMsg::OpenFilesFinished { gen, result });
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn process_messages(&mut self, ctx: &egui::Context) {
+        while let Ok(msg) = self.rx.try_recv() {
+            match msg {
+                WorkerMsg::Activate => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    if !self.busy {
+                        self.start_refresh(ctx, false);
+                    }
+                }
+                WorkerMsg::Refreshed {
+                    gen,
+                    drives,
+                    clear_banner,
+                } => {
+                    if gen != self.op_gen {
+                        continue;
+                    }
+                    self.busy = false;
+                    self.busy_label.clear();
+
+                    let prev_block = self
+                        .selected_drive()
+                        .map(|d| d.drive.block_device.clone());
+                    self.drives = drives;
+
+                    if let Some(prev) = prev_block {
+                        if let Some(pos) = self
+                            .drives
+                            .iter()
+                            .position(|d| d.drive.block_device == prev)
+                        {
+                            self.selected_idx = pos;
+                        } else {
+                            self.selected_idx = 0;
+                        }
+                    } else {
+                        self.selected_idx = 0;
+                    }
+
+                    if clear_banner {
+                        self.status_banner = None;
+                    }
+
+                    let sel_state = self.selected_drive().map(|sel| {
+                        (
+                            sel.is_unlocked(),
+                            sel.is_blocked(),
+                            sel.is_locked(),
+                            sel.drive.has_partitions && sel.volume.is_some(),
+                        )
+                    });
+                    match sel_state {
+                        Some((true, _, _, has_ready_vol)) => {
+                            self.password.zeroize();
+                            self.show_password = false;
+                            if has_ready_vol {
+                                self.post_unlock_polls.clear();
+                            }
+                            self.hide_form_until_unlocked = false;
+                        }
+                        Some((_, true, _, _)) => {
+                            self.password.zeroize();
+                            self.show_password = false;
+                            self.hide_form_until_unlocked = false;
+                        }
+                        Some((_, _, true, _)) => {
+                            if !self.hide_form_until_unlocked {
+                                self.focus_password_next_frame = true;
+                            }
+                        }
+                        Some(_) => {}
+                        None => {
+                            self.password.zeroize();
+                            self.show_password = false;
+                            self.post_unlock_polls.clear();
+                            self.hide_form_until_unlocked = false;
+                        }
+                    }
+
+                    if self.post_unlock_polls.is_empty() && self.hide_form_until_unlocked {
+                        self.hide_form_until_unlocked = false;
+                    }
+                }
+                WorkerMsg::UnlockFinished {
+                    gen,
+                    result,
+                    rescan_warning,
+                } => {
+                    if gen != self.op_gen {
+                        continue;
+                    }
+                    self.busy = false;
+                    self.busy_label.clear();
+
+                    match result {
+                        Ok(UnlockOutcome::Unlocked) => {
+                            self.password.zeroize();
+                            self.show_password = false;
+                            self.hide_form_until_unlocked = true;
+                            if let Some(warn) = rescan_warning {
+                                self.status_banner = Some((
+                                    StatusTone::Info,
+                                    format!("Unlocked, but partition rescan failed: {warn}"),
+                                ));
+                            } else {
+                                self.status_banner = Some((
+                                    StatusTone::Success,
+                                    "Drive unlocked successfully.".to_string(),
+                                ));
+                            }
+                            let now = Instant::now();
+                            self.post_unlock_polls = vec![
+                                now + Duration::from_millis(1200),
+                                now + Duration::from_millis(3000),
+                            ];
+                            self.start_refresh(ctx, false);
+                        }
+                        Ok(UnlockOutcome::AlreadyUnlocked) => {
+                            self.password.zeroize();
+                            self.show_password = false;
+                            self.status_banner = Some((
+                                StatusTone::Success,
+                                "Drive is already unlocked.".to_string(),
+                            ));
+                            self.start_refresh(ctx, false);
+                        }
+                        Err(err) => {
+                            let (msg, should_refresh) = match err.kind {
+                                ErrorKind::WrongPassword => {
+                                    self.focus_password_next_frame = true;
+                                    ("Incorrect password. Please try again.".to_string(), false)
+                                }
+                                ErrorKind::UnlockBlocked => (
+                                    "Too many failed attempts. Unplug and reconnect the drive."
+                                        .to_string(),
+                                    true,
+                                ),
+                                ErrorKind::PermissionDeniedOpen => (
+                                    "Permission denied on /dev/sg*. Run ./install.sh once."
+                                        .to_string(),
+                                    false,
+                                ),
+                                ErrorKind::PermissionDeniedRawIo => (
+                                    "Helper missing CAP_SYS_RAWIO. Run ./install.sh once."
+                                        .to_string(),
+                                    false,
+                                ),
+                                ErrorKind::HelperNotFound => (
+                                    "wd-unlocker-helper not found. Run ./install.sh once."
+                                        .to_string(),
+                                    false,
+                                ),
+                                _ => (err.message, false),
+                            };
+                            self.status_banner = Some((StatusTone::Error, msg));
+                            if should_refresh {
+                                self.start_refresh(ctx, false);
+                            }
+                        }
+                    }
+                }
+                WorkerMsg::RescanFinished { gen, result } => {
+                    if gen != self.op_gen {
+                        continue;
+                    }
+                    self.busy = false;
+                    self.busy_label.clear();
+
+                    match result {
+                        Ok(true) => {
+                            self.status_banner = Some((
+                                StatusTone::Success,
+                                "Volume detected and ready in Files.".to_string(),
+                            ));
+                            self.start_refresh(ctx, false);
+                        }
+                        Ok(false) => {
+                            self.status_banner = Some((
+                                StatusTone::Info,
+                                "Rescan completed via UDisks2.".to_string(),
+                            ));
+                            self.start_refresh(ctx, false);
+                        }
+                        Err(err) => {
+                            self.status_banner =
+                                Some((StatusTone::Error, format!("Rescan failed: {err}")));
+                        }
+                    }
+                }
+                WorkerMsg::OpenFilesFinished { gen, result } => {
+                    if gen != self.op_gen {
+                        continue;
+                    }
+                    self.busy = false;
+                    self.busy_label.clear();
+
+                    match result {
+                        Ok(_) => {
+                            self.status_banner = Some((
+                                StatusTone::Success,
+                                "Opened volume in Files.".to_string(),
+                            ));
+                            self.start_refresh(ctx, false);
+                        }
+                        Err(err) => {
+                            self.status_banner = Some((StatusTone::Error, err));
+                        }
+                    }
+                }
+            }
+        }
+
+        if !self.busy && !self.post_unlock_polls.is_empty() {
+            let now = Instant::now();
+            if now >= self.post_unlock_polls[0] {
+                self.post_unlock_polls.remove(0);
+                self.start_refresh(ctx, false);
+            } else {
+                let wait = self.post_unlock_polls[0].saturating_duration_since(now);
+                ctx.request_repaint_after(wait);
+            }
+        }
+    }
+
+    fn handle_screenshot_lifecycle(&mut self, ctx: &egui::Context) {
+        let Some(ref target) = self.screenshot_target else {
+            return;
+        };
+
+        let captured = ctx.input(|i| {
+            i.events.iter().find_map(|ev| match ev {
+                egui::Event::Screenshot { image, .. } => Some(Arc::clone(image)),
+                _ => None,
+            })
+        });
+
+        if let Some(image) = captured {
+            if let Err(err) = save_screenshot_png(target, &image) {
+                eprintln!("Failed to save screenshot: {err}");
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+
+        if !self.busy {
+            self.settled_frames = self.settled_frames.saturating_add(1);
+            if self.settled_frames >= 3 && !self.screenshot_requested {
+                self.screenshot_requested = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
+            }
+            ctx.request_repaint();
+        }
+    }
+}
+
+fn paint_status_icon(ui: &mut egui::Ui, icon: StatusIcon, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
+    paint_icon_in_rect(ui.painter(), rect, icon, color);
+}
+
+fn paint_icon_in_rect(painter: &egui::Painter, rect: Rect, icon: StatusIcon, color: Color32) {
+    let c = rect.center();
+    let w = rect.width();
+    let stroke = Stroke::new((w * 0.145).clamp(1.6_f32, 2.4_f32), color);
+
+    match icon {
+        StatusIcon::Check => {
+            let p1 = Pos2::new(rect.left() + w * 0.18, c.y + w * 0.03);
+            let p2 = Pos2::new(c.x - w * 0.08, rect.bottom() - w * 0.22);
+            let p3 = Pos2::new(rect.right() - w * 0.16, rect.top() + w * 0.22);
+            painter.line_segment([p1, p2], stroke);
+            painter.line_segment([p2, p3], stroke);
+        }
+        StatusIcon::Cross => {
+            let pad = w * 0.23;
+            painter.line_segment(
+                [
+                    Pos2::new(rect.left() + pad, rect.top() + pad),
+                    Pos2::new(rect.right() - pad, rect.bottom() - pad),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(rect.right() - pad, rect.top() + pad),
+                    Pos2::new(rect.left() + pad, rect.bottom() - pad),
+                ],
+                stroke,
+            );
+        }
+        StatusIcon::Lock => {
+            let body = Rect::from_min_max(
+                Pos2::new(rect.left() + w * 0.18, c.y - w * 0.03),
+                Pos2::new(rect.right() - w * 0.18, rect.bottom() - w * 0.12),
+            );
+            painter.rect_filled(body, CornerRadius::same(2), color);
+            let shackle_stroke = Stroke::new((w * 0.12).max(1.5_f32), color);
+            let pts = [
+                Pos2::new(c.x - w * 0.21, c.y - w * 0.03),
+                Pos2::new(c.x - w * 0.21, rect.top() + w * 0.25),
+                Pos2::new(c.x - w * 0.10, rect.top() + w * 0.13),
+                Pos2::new(c.x + w * 0.10, rect.top() + w * 0.13),
+                Pos2::new(c.x + w * 0.21, rect.top() + w * 0.25),
+                Pos2::new(c.x + w * 0.21, c.y - w * 0.03),
+            ];
+            for seg in pts.windows(2) {
+                painter.line_segment([seg[0], seg[1]], shackle_stroke);
+            }
+        }
+        StatusIcon::Info => {
+            painter.circle_stroke(c, w * 0.40, Stroke::new(1.5_f32, color));
+            painter.circle_filled(Pos2::new(c.x, c.y - w * 0.18), 1.1_f32, color);
+            painter.line_segment(
+                [
+                    Pos2::new(c.x, c.y - w * 0.03),
+                    Pos2::new(c.x, c.y + w * 0.23),
+                ],
+                Stroke::new(1.5_f32, color),
+            );
+        }
+    }
+}
+
+fn paint_refresh_arrow(painter: &egui::Painter, center: Pos2, radius: f32, color: Color32) {
+    let stroke = Stroke::new(1.6_f32, color);
+    let start_angle = -0.55_f32;
+    let sweep = std::f32::consts::TAU * 0.76;
+    let steps = 16;
+    let mut pts = Vec::with_capacity(steps + 1);
+    for i in 0..=steps {
+        let a = start_angle + (i as f32 / steps as f32) * sweep;
+        pts.push(Pos2::new(center.x + radius * a.cos(), center.y + radius * a.sin()));
+    }
+    painter.add(egui::Shape::line(pts, stroke));
+
+    // Crisp filled triangular arrowhead tangent at the end of the arc
+    let tip_angle = start_angle + sweep;
+    let tip = Pos2::new(
+        center.x + radius * tip_angle.cos(),
+        center.y + radius * tip_angle.sin(),
+    );
+    // Tangent direction pointing clockwise along the arc
+    let tx = -tip_angle.sin();
+    let ty = tip_angle.cos();
+    // Outward radial unit vector
+    let rx = tip_angle.cos();
+    let ry = tip_angle.sin();
+
+    let head = Pos2::new(tip.x + tx * 2.2, tip.y + ty * 2.2);
+    let wing_out = Pos2::new(tip.x - tx * 2.8 + rx * 2.7, tip.y - ty * 2.8 + ry * 2.7);
+    let wing_in = Pos2::new(tip.x - tx * 2.8 - rx * 2.3, tip.y - ty * 2.8 - ry * 2.3);
+    painter.add(egui::Shape::convex_polygon(
+        vec![head, wing_out, wing_in],
+        color,
+        Stroke::NONE,
+    ));
+}
+
+fn paint_button_icon(painter: &egui::Painter, center: Pos2, icon: ButtonIcon, color: Color32) {
+    match icon {
+        ButtonIcon::Unlock => {
+            // Open padlock silhouette (body + raised open shackle on left)
+            let body = Rect::from_min_max(
+                Pos2::new(center.x - 5.2, center.y - 0.8),
+                Pos2::new(center.x + 5.2, center.y + 6.4),
+            );
+            painter.rect_filled(body, CornerRadius::same(2), color);
+            let shackle_stroke = Stroke::new(1.6_f32, color);
+            let pts = [
+                Pos2::new(center.x - 3.2, center.y - 0.8),
+                Pos2::new(center.x - 3.2, center.y - 4.4),
+                Pos2::new(center.x - 1.5, center.y - 6.0),
+                Pos2::new(center.x + 1.5, center.y - 6.0),
+                Pos2::new(center.x + 3.2, center.y - 4.4),
+                Pos2::new(center.x + 3.2, center.y - 3.0),
+            ];
+            for seg in pts.windows(2) {
+                painter.line_segment([seg[0], seg[1]], shackle_stroke);
+            }
+        }
+        ButtonIcon::Folder => {
+            let stroke = Stroke::new(1.5_f32, color);
+            let tab = [
+                Pos2::new(center.x - 6.5, center.y - 4.5),
+                Pos2::new(center.x - 1.5, center.y - 4.5),
+                Pos2::new(center.x, center.y - 2.6),
+                Pos2::new(center.x + 6.5, center.y - 2.6),
+                Pos2::new(center.x + 6.5, center.y + 5.2),
+                Pos2::new(center.x - 6.5, center.y + 5.2),
+                Pos2::new(center.x - 6.5, center.y - 4.5),
+            ];
+            painter.add(egui::Shape::line(tab.to_vec(), stroke));
+        }
+        ButtonIcon::Scan => {
+            paint_refresh_arrow(painter, center, 5.4, color);
+        }
+    }
+}
+
+/// Draw a sleek vector eye / eye-slash icon for the password visibility toggle.
+fn paint_eye_button(
+    ui: &mut egui::Ui,
+    visible: bool,
+    color: Color32,
+    hover_bg: Color32,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+    if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(6), hover_bg);
+    }
+    let painter = ui.painter();
+    let c = rect.center();
+    let stroke = Stroke::new(1.5_f32, color);
+
+    let rx = 7.2_f32;
+    let ry = 4.4_f32;
+    let steps = 10;
+    let mut upper = Vec::with_capacity(steps + 1);
+    let mut lower = Vec::with_capacity(steps + 1);
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let x = c.x - rx + t * 2.0 * rx;
+        let dy = (std::f32::consts::PI * t).sin() * ry;
+        upper.push(Pos2::new(x, c.y - dy));
+        lower.push(Pos2::new(x, c.y + dy));
+    }
+    painter.add(egui::Shape::line(upper, stroke));
+    painter.add(egui::Shape::line(lower, stroke));
+    painter.circle_filled(c, 2.1_f32, color);
+
+    if visible {
+        painter.line_segment(
+            [
+                Pos2::new(c.x - 6.5, c.y + 5.5),
+                Pos2::new(c.x + 6.5, c.y - 5.5),
+            ],
+            Stroke::new(1.7_f32, color),
+        );
+    }
+    resp
+}
+
+#[derive(Clone, Copy)]
+enum HeaderAction {
+    Refresh,
+    Minimize,
+    Close,
+}
+
+fn paint_header_button(
+    ui: &mut egui::Ui,
+    action: HeaderAction,
+    enabled: bool,
+    palette: &WdPalette,
+) -> egui::Response {
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), sense);
+    let painter = ui.painter();
+    let c = rect.center();
+
+    if enabled && resp.hovered() {
+        let hover_fill = match action {
+            HeaderAction::Close => Color32::from_rgb(214, 58, 52),
+            _ => palette.header_btn_hover,
+        };
+        painter.rect_filled(rect, CornerRadius::same(7), hover_fill);
+    }
+
+    let fg = if !enabled {
+        Color32::from_rgba_unmultiplied(
+            palette.header_fg.r(),
+            palette.header_fg.g(),
+            palette.header_fg.b(),
+            90,
+        )
+    } else if resp.hovered() && matches!(action, HeaderAction::Close) {
+        Color32::WHITE
+    } else {
+        palette.header_fg
+    };
+
+    let stroke = Stroke::new(1.6_f32, fg);
+    match action {
+        HeaderAction::Refresh => {
+            paint_refresh_arrow(painter, c, 5.4, fg);
+        }
+        HeaderAction::Minimize => {
+            painter.line_segment(
+                [Pos2::new(c.x - 5.0, c.y + 1.5), Pos2::new(c.x + 5.0, c.y + 1.5)],
+                stroke,
+            );
+        }
+        HeaderAction::Close => {
+            let d = 4.4_f32;
+            painter.line_segment([Pos2::new(c.x - d, c.y - d), Pos2::new(c.x + d, c.y + d)], stroke);
+            painter.line_segment([Pos2::new(c.x + d, c.y - d), Pos2::new(c.x - d, c.y + d)], stroke);
+        }
+    }
+
+    resp
+}
+
+/// Hardware-grade vector illustration of a Western Digital My Passport external drive:
+/// soft ambient halo, 1px specular bevel rim, two-tone matte + 3D molded ribbed lower half,
+/// USB port notch, embossed WD logo, 3-layer glowing LED, and status badge.
+fn paint_wd_drive_illustration(
+    ui: &mut egui::Ui,
+    state: DriveVisualState,
+    palette: &WdPalette,
+) {
+    let (alloc_rect, _) = ui.allocate_exact_size(Vec2::new(92.0, 110.0), Sense::hover());
+    let painter = ui.painter();
+
+    let drive_rect = Rect::from_min_size(
+        Pos2::new(alloc_rect.left() + 10.0, alloc_rect.top() + 5.0),
+        Vec2::new(66.0, 96.0),
+    );
+
+    let led_color = match state {
+        DriveVisualState::Locked => palette.warn,
+        DriveVisualState::Unlocked => palette.success,
+        DriveVisualState::Blocked => palette.error,
+        DriveVisualState::Empty => Color32::from_rgb(92, 106, 126),
+    };
+
+    let (top_fill, bot_fill, shell_stroke, ridge_dark, ridge_light, mark_color) =
+        match (palette.dark, state) {
+            (true, DriveVisualState::Empty) => (
+                Color32::from_rgb(28, 37, 50),
+                Color32::from_rgb(21, 28, 39),
+                Color32::from_rgb(56, 70, 92),
+                Color32::from_rgb(16, 22, 31),
+                Color32::from_rgb(38, 49, 66),
+                Color32::from_rgb(84, 99, 122),
+            ),
+            (true, _) => (
+                Color32::from_rgb(42, 54, 72),
+                Color32::from_rgb(25, 34, 48),
+                Color32::from_rgb(78, 99, 128),
+                Color32::from_rgb(16, 23, 34),
+                Color32::from_rgb(50, 64, 86),
+                Color32::from_rgb(198, 214, 236),
+            ),
+            (false, DriveVisualState::Empty) => (
+                Color32::from_rgb(228, 235, 244),
+                Color32::from_rgb(212, 221, 234),
+                Color32::from_rgb(176, 190, 210),
+                Color32::from_rgb(194, 204, 220),
+                Color32::from_rgb(238, 243, 250),
+                Color32::from_rgb(142, 156, 178),
+            ),
+            (false, _) => (
+                Color32::from_rgb(52, 66, 88),
+                Color32::from_rgb(32, 43, 60),
+                Color32::from_rgb(84, 104, 134),
+                Color32::from_rgb(20, 28, 41),
+                Color32::from_rgb(58, 74, 98),
+                Color32::from_rgb(226, 236, 248),
+            ),
+        };
+
+    // Soft grounded drop shadow
+    painter.rect_filled(
+        drive_rect.translate(Vec2::new(0.0, 4.0)),
+        CornerRadius::same(9),
+        Color32::from_rgba_unmultiplied(0, 0, 0, if palette.dark { 85 } else { 38 }),
+    );
+
+    // Base enclosure
+    painter.rect_filled(drive_rect, CornerRadius::same(8), bot_fill);
+
+    // Iconic WD My Passport upper smooth matte shell (44%)
+    let split_y = drive_rect.top() + drive_rect.height() * 0.44;
+    let upper_rect = Rect::from_min_max(drive_rect.min, Pos2::new(drive_rect.right(), split_y));
+    painter.rect_filled(
+        upper_rect,
+        CornerRadius {
+            nw: 8,
+            ne: 8,
+            sw: 0,
+            se: 0,
+        },
+        top_fill,
+    );
+
+    // Subtle 1px top specular metallic highlight
+    painter.line_segment(
+        [
+            Pos2::new(drive_rect.left() + 7.0, drive_rect.top() + 1.5),
+            Pos2::new(drive_rect.right() - 7.0, drive_rect.top() + 1.5),
+        ],
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 36)),
+    );
+
+    // Center bevel seam between upper smooth and lower ribbed sections
+    painter.line_segment(
+        [
+            Pos2::new(drive_rect.left() + 1.5, split_y),
+            Pos2::new(drive_rect.right() - 1.5, split_y),
+        ],
+        Stroke::new(1.0_f32, ridge_dark),
+    );
+    painter.line_segment(
+        [
+            Pos2::new(drive_rect.left() + 1.5, split_y + 1.0),
+            Pos2::new(drive_rect.right() - 1.5, split_y + 1.0),
+        ],
+        Stroke::new(1.0_f32, ridge_light),
+    );
+
+    // Molded 3D ribbed texture on lower half (alternating shadow + highlight)
+    let mut y = split_y + 7.5;
+    while y < drive_rect.bottom() - 9.0 {
+        painter.line_segment(
+            [
+                Pos2::new(drive_rect.left() + 6.0, y),
+                Pos2::new(drive_rect.right() - 6.0, y),
+            ],
+            Stroke::new(1.0_f32, ridge_dark),
+        );
+        painter.line_segment(
+            [
+                Pos2::new(drive_rect.left() + 6.0, y + 1.1),
+                Pos2::new(drive_rect.right() - 6.0, y + 1.1),
+            ],
+            Stroke::new(0.9_f32, ridge_light),
+        );
+        y += 6.5;
+    }
+
+    // Subtle bottom USB port notch
+    let port_rect = Rect::from_center_size(
+        Pos2::new(drive_rect.center().x, drive_rect.bottom() - 2.0),
+        Vec2::new(14.0, 2.5),
+    );
+    painter.rect_filled(port_rect, CornerRadius::same(1), ridge_dark);
+
+    // Embossed WD micro-mark (subtle shadow + crisp foreground)
+    let logo_pos = Pos2::new(drive_rect.center().x, drive_rect.top() + 22.0);
+    painter.text(
+        logo_pos + Vec2::new(0.0, 0.8),
+        egui::Align2::CENTER_CENTER,
+        "WD",
+        bold_font(12.5),
+        Color32::from_rgba_unmultiplied(0, 0, 0, 90),
+    );
+    painter.text(
+        logo_pos,
+        egui::Align2::CENTER_CENTER,
+        "WD",
+        bold_font(12.5),
+        mark_color,
+    );
+
+    // 3-layer blooming live status LED
+    let led_pos = Pos2::new(drive_rect.right() - 10.0, drive_rect.top() + 10.0);
+    if state != DriveVisualState::Empty {
+        painter.circle_filled(
+            led_pos,
+            8.5_f32,
+            Color32::from_rgba_unmultiplied(led_color.r(), led_color.g(), led_color.b(), 22),
+        );
+        painter.circle_filled(
+            led_pos,
+            5.0_f32,
+            Color32::from_rgba_unmultiplied(led_color.r(), led_color.g(), led_color.b(), 65),
+        );
+        painter.circle_filled(led_pos, 2.4_f32, led_color);
+        painter.circle_filled(
+            led_pos,
+            1.0_f32,
+            Color32::from_rgba_unmultiplied(255, 255, 255, 195),
+        );
+    } else {
+        painter.circle_filled(led_pos, 2.2_f32, led_color);
+    }
+
+    // Crisp outer rim stroke
+    painter.rect_stroke(
+        drive_rect,
+        CornerRadius::same(8),
+        Stroke::new(1.2_f32, shell_stroke),
+        StrokeKind::Inside,
+    );
+
+    // Overlapping circular semantic status badge on bottom-right corner
+    if state != DriveVisualState::Empty {
+        let badge_center = Pos2::new(drive_rect.right() - 1.0, drive_rect.bottom() - 5.0);
+        let badge_r = 12.5_f32;
+        painter.circle_filled(badge_center, badge_r + 2.6, palette.card_bg);
+        painter.circle_filled(badge_center, badge_r, led_color);
+
+        let icon_rect = Rect::from_center_size(badge_center, Vec2::splat(14.0));
+        let icon = match state {
+            DriveVisualState::Locked => StatusIcon::Lock,
+            DriveVisualState::Unlocked => StatusIcon::Check,
+            DriveVisualState::Blocked => StatusIcon::Cross,
+            DriveVisualState::Empty => StatusIcon::Info,
+        };
+        let badge_fg = if state == DriveVisualState::Locked && palette.dark {
+            Color32::from_rgb(18, 22, 28)
+        } else {
+            Color32::WHITE
+        };
+        paint_icon_in_rect(painter, icon_rect, icon, badge_fg);
+    }
+}
+
+fn draw_status_pill(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
+    egui::Frame::NONE
+        .fill(bg)
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(egui::Margin::symmetric(8, 3))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).font(bold_font(10.5)).color(fg));
+        });
+}
+
+fn draw_mono_chip(ui: &mut egui::Ui, text: &str, palette: &WdPalette) {
+    egui::Frame::NONE
+        .fill(palette.chip_bg)
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(egui::Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(text)
+                    .font(mono_font(10.8))
+                    .color(palette.text_secondary),
+            );
+        });
+}
+
+/// Sleek surface card with a crisp 3px vertical semantic accent bar on the left edge.
+fn paint_accent_card(
+    ui: &mut egui::Ui,
+    accent: Color32,
+    palette: &WdPalette,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    let resp = egui::Frame::NONE
+        .fill(palette.card_bg)
+        .stroke(Stroke::new(1.0_f32, palette.card_border))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(egui::Margin {
+            left: 16,
+            right: 14,
+            top: 12,
+            bottom: 12,
+        })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add_contents(ui);
+        });
+
+    let r = resp.response.rect;
+    let bar = Rect::from_min_max(
+        Pos2::new(r.left() + 1.0, r.top() + 8.0),
+        Pos2::new(r.left() + 4.0, r.bottom() - 8.0),
+    );
+    ui.painter()
+        .rect_filled(bar, CornerRadius::same(2), accent);
+}
+
+fn primary_wd_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    icon: Option<ButtonIcon>,
+    enabled: bool,
+    width: f32,
+    palette: &WdPalette,
+) -> egui::Response {
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 40.0), sense);
+    let fill = if !enabled {
+        palette.wd_blue_disabled
+    } else if resp.is_pointer_button_down_on() {
+        Color32::from_rgb(0, 81, 149)
+    } else if resp.hovered() {
+        palette.wd_blue_hover
+    } else {
+        palette.wd_blue
+    };
+
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(8), fill);
+
+    if enabled {
+        // Subtle 1px top highlight inside active WD Blue button
+        ui.painter().line_segment(
+            [
+                Pos2::new(rect.left() + 8.0, rect.top() + 1.0),
+                Pos2::new(rect.right() - 8.0, rect.top() + 1.0),
+            ],
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 42)),
+        );
+    } else {
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(8),
+            Stroke::new(1.0_f32, palette.wd_blue_disabled_border),
+            StrokeKind::Inside,
+        );
+    }
+
+    let text_color = if enabled {
+        Color32::WHITE
+    } else if palette.dark {
+        Color32::from_rgb(108, 128, 154)
+    } else {
+        Color32::from_rgb(112, 132, 156)
+    };
+
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), bold_font(13.5), text_color);
+    let text_size = galley.size();
+
+    if let Some(btn_icon) = icon {
+        let icon_w = 15.0_f32;
+        let gap = 8.0_f32;
+        let group_w = icon_w + gap + text_size.x;
+        let start_x = rect.center().x - group_w * 0.5;
+        paint_button_icon(
+            ui.painter(),
+            Pos2::new(start_x + icon_w * 0.5, rect.center().y),
+            btn_icon,
+            text_color,
+        );
+        ui.painter().galley(
+            Pos2::new(start_x + icon_w + gap, rect.center().y - text_size.y * 0.5),
+            galley,
+            text_color,
+        );
+    } else {
+        ui.painter().galley(
+            Pos2::new(
+                rect.center().x - text_size.x * 0.5,
+                rect.center().y - text_size.y * 0.5,
+            ),
+            galley,
+            text_color,
+        );
+    }
+
+    resp
+}
+
+fn secondary_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    enabled: bool,
+    width: f32,
+    palette: &WdPalette,
+) -> egui::Response {
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 40.0), sense);
+    let fill = if enabled && resp.hovered() {
+        palette.secondary_hover
+    } else {
+        palette.secondary_bg
+    };
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(8), fill);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(1.0_f32, palette.card_border),
+        StrokeKind::Inside,
+    );
+    let fg = if enabled {
+        palette.text_primary
+    } else {
+        palette.text_muted
+    };
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        bold_font(13.0),
+        fg,
+    );
+    resp
+}
+
+impl eframe::App for WdUnlockerApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        egui::Rgba::TRANSPARENT.to_array()
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.password.zeroize();
+    }
+
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.process_messages(ctx);
+
+        let dark_mode = match self.theme_override {
+            Some(ThemeOverride::Dark) => true,
+            Some(ThemeOverride::Light) => false,
+            None => ctx.style().visuals.dark_mode,
+        };
+        let palette = WdPalette::for_mode(dark_mode);
+
+        let mut visuals = if dark_mode {
+            egui::Visuals::dark()
+        } else {
+            egui::Visuals::light()
+        };
+        visuals.panel_fill = Color32::TRANSPARENT;
+        visuals.window_fill = palette.card_bg;
+        visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(
+            palette.wd_blue.r(),
+            palette.wd_blue.g(),
+            palette.wd_blue.b(),
+            120,
+        );
+        visuals.override_text_color = Some(palette.text_primary);
+        ctx.set_visuals(visuals);
+
+        let mut submit_unlock = false;
+        let mut submit_rescan = false;
+        let mut submit_open_part: Option<String> = None;
+        let mut trigger_refresh = false;
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ctx, |ui| {
+                let window_rect = ui.max_rect();
+                let outer_radius = CornerRadius::same(14);
+
+                ui.painter()
+                    .rect_filled(window_rect, outer_radius, palette.bg);
+
+                // === 1. Integrated WD Brand Header Bar (56px tall, draggable) ===
+                let header_rect = Rect::from_min_size(
+                    window_rect.min,
+                    Vec2::new(window_rect.width(), 56.0),
+                );
+                ui.painter().rect_filled(
+                    header_rect,
+                    CornerRadius {
+                        nw: 14,
+                        ne: 14,
+                        sw: 0,
+                        se: 0,
+                    },
+                    palette.header_bg,
+                );
+                // Subtle top specular hairline inside header
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(header_rect.left() + 14.0, header_rect.top() + 1.5),
+                        Pos2::new(header_rect.right() - 14.0, header_rect.top() + 1.5),
+                    ],
+                    Stroke::new(
+                        1.0_f32,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, if palette.dark { 18 } else { 32 }),
+                    ),
+                );
+                // Signature WD blue accent bar along bottom of header
+                let accent_color = if palette.dark {
+                    palette.wd_blue
+                } else {
+                    Color32::from_rgb(0, 56, 108)
+                };
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(header_rect.left() + 1.0, header_rect.bottom()),
+                        Pos2::new(header_rect.right() - 1.0, header_rect.bottom()),
+                    ],
+                    Stroke::new(2.0_f32, accent_color),
+                );
+
+                // Drag region left of header controls
+                let drag_rect = Rect::from_min_max(
+                    header_rect.min,
+                    Pos2::new(header_rect.right() - 116.0, header_rect.bottom()),
+                );
+                let drag_resp = ui.interact(drag_rect, ui.id().with("titlebar_drag"), Sense::drag());
+                if drag_resp.drag_started_by(egui::PointerButton::Primary) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+
+                let mut header_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(header_rect.shrink2(Vec2::new(16.0, 0.0)))
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+
+                // WD Monogram Badge with subtle top bevel
+                let (badge_rect, _) =
+                    header_ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+                let (mono_bg, mono_fg) = if palette.dark {
+                    (palette.wd_blue, Color32::WHITE)
+                } else {
+                    (Color32::WHITE, Color32::from_rgb(0, 74, 140))
+                };
+                header_ui
+                    .painter()
+                    .rect_filled(badge_rect, CornerRadius::same(7), mono_bg);
+                header_ui.painter().line_segment(
+                    [
+                        Pos2::new(badge_rect.left() + 5.0, badge_rect.top() + 1.2),
+                        Pos2::new(badge_rect.right() - 5.0, badge_rect.top() + 1.2),
+                    ],
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 65)),
+                );
+                header_ui.painter().text(
+                    badge_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "WD",
+                    bold_font(12.0),
+                    mono_fg,
+                );
+
+                header_ui.add_space(7.0);
+                // Clean two-line brand lockup with breathing room below descenders
+                let (brand_rect, _) =
+                    header_ui.allocate_exact_size(Vec2::new(175.0, 34.0), Sense::hover());
+                header_ui.painter().text(
+                    Pos2::new(brand_rect.left(), brand_rect.top() + 8.5),
+                    egui::Align2::LEFT_CENTER,
+                    "Western Digital",
+                    bold_font(14.0),
+                    palette.header_fg,
+                );
+                header_ui.painter().text(
+                    Pos2::new(brand_rect.left(), brand_rect.bottom() - 6.5),
+                    egui::Align2::LEFT_CENTER,
+                    "DISK UNLOCKER",
+                    bold_font(8.8),
+                    palette.header_sub,
+                );
+
+                header_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if paint_header_button(ui, HeaderAction::Close, true, &palette).clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    if paint_header_button(ui, HeaderAction::Minimize, true, &palette).clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                    }
+                    if paint_header_button(ui, HeaderAction::Refresh, !self.busy, &palette)
+                        .on_hover_text("Refresh drives")
+                        .clicked()
+                    {
+                        trigger_refresh = true;
+                    }
+                });
+
+                // === 2. Main Content Body ===
+                let footer_h = 34.0;
+                let body_rect = Rect::from_min_max(
+                    Pos2::new(window_rect.left() + 20.0, header_rect.bottom() + 14.0),
+                    Pos2::new(window_rect.right() - 20.0, window_rect.bottom() - footer_h - 6.0),
+                );
+                let mut body_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(body_rect)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+
+                // Multi-drive selector (only when >1 WD drive connected)
+                if self.drives.len() > 1 {
+                    let row_w = body_ui.available_width();
+                    body_ui.allocate_ui_with_layout(
+                        Vec2::new(row_w, 28.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.label(
+                                RichText::new("Drive:")
+                                    .font(bold_font(12.0))
+                                    .color(palette.text_secondary),
+                            );
+                            let current_label = self
+                                .selected_drive()
+                                .map(|d| format!("{} ({})", d.drive.model, d.drive.block_device))
+                                .unwrap_or_default();
+                            ui.add_enabled_ui(!self.busy, |ui| {
+                                egui::ComboBox::from_id_salt("drive_selector")
+                                    .selected_text(current_label)
+                                    .width(ui.available_width())
+                                    .show_ui(ui, |ui| {
+                                        for (idx, entry) in self.drives.iter().enumerate() {
+                                            let size = format_size(entry.drive.size_sectors);
+                                            let label = if size.is_empty() {
+                                                format!(
+                                                    "{} ({})",
+                                                    entry.drive.model, entry.drive.block_device
+                                                )
+                                            } else {
+                                                format!(
+                                                    "{} — {} ({})",
+                                                    entry.drive.model, size, entry.drive.block_device
+                                                )
+                                            };
+                                            if ui
+                                                .selectable_value(&mut self.selected_idx, idx, label)
+                                                .changed()
+                                            {
+                                                self.password.zeroize();
+                                                self.show_password = false;
+                                                self.status_banner = None;
+                                                self.hide_form_until_unlocked = false;
+                                                self.focus_password_next_frame = true;
+                                            }
+                                        }
+                                    });
+                            });
+                        },
+                    );
+                    body_ui.add_space(10.0);
+                }
+
+                // === Hero Hardware Card ===
+                let drive_visual = match self.selected_drive() {
+                    Some(e) if e.is_blocked() => DriveVisualState::Blocked,
+                    Some(e) if e.is_unlocked() => DriveVisualState::Unlocked,
+                    Some(_) => DriveVisualState::Locked,
+                    None => DriveVisualState::Empty,
+                };
+
+                egui::Frame::NONE
+                    .fill(palette.card_bg)
+                    .stroke(Stroke::new(1.0_f32, palette.card_border))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(egui::Margin::symmetric(16, 14))
+                    .show(&mut body_ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 14.0;
+                            paint_wd_drive_illustration(ui, drive_visual, &palette);
+
+                            ui.vertical(|ui| {
+                                ui.add_space(4.0);
+                                ui.spacing_mut().item_spacing.y = 7.0;
+
+                                if let Some(entry) = self.selected_drive() {
+                                    // Row 1: Model + Capacity Pill (strictly vertically centered)
+                                    let row_w = ui.available_width();
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(row_w, 24.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.spacing_mut().item_spacing.x = 8.0;
+                                            ui.label(
+                                                RichText::new(&entry.drive.model)
+                                                    .font(bold_font(16.5))
+                                                    .color(palette.text_primary),
+                                            );
+                                            let size = format_size(entry.drive.size_sectors);
+                                            if !size.is_empty() {
+                                                draw_status_pill(
+                                                    ui,
+                                                    &size,
+                                                    palette.info,
+                                                    palette.info_bg,
+                                                );
+                                            }
+                                        },
+                                    );
+
+                                    // Row 2: Status Pill + Cipher (strictly vertically centered)
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(row_w, 22.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.spacing_mut().item_spacing.x = 8.0;
+                                            let (pill_text, pill_fg, pill_bg) = match &entry.probe {
+                                                DriveProbeState::Hardware(p) => match p.status {
+                                                    SecurityStatus::Locked => {
+                                                        ("LOCKED", palette.warn, palette.warn_bg)
+                                                    }
+                                                    SecurityStatus::Unlocked => (
+                                                        "UNLOCKED",
+                                                        palette.success,
+                                                        palette.success_bg,
+                                                    ),
+                                                    SecurityStatus::NoLock => (
+                                                        "UNENCRYPTED",
+                                                        palette.success,
+                                                        palette.success_bg,
+                                                    ),
+                                                    SecurityStatus::LockedUnlockBlocked => (
+                                                        "LOCKOUT",
+                                                        palette.error,
+                                                        palette.error_bg,
+                                                    ),
+                                                    _ => ("UNKNOWN", palette.info, palette.info_bg),
+                                                },
+                                                DriveProbeState::SysfsFallback {
+                                                    likely_unlocked,
+                                                    ..
+                                                } => {
+                                                    if *likely_unlocked {
+                                                        (
+                                                            "UNLOCKED",
+                                                            palette.success,
+                                                            palette.success_bg,
+                                                        )
+                                                    } else {
+                                                        ("LOCKED", palette.warn, palette.warn_bg)
+                                                    }
+                                                }
+                                                DriveProbeState::NoSgDevice => {
+                                                    ("NO SG NODE", palette.error, palette.error_bg)
+                                                }
+                                            };
+                                            draw_status_pill(ui, pill_text, pill_fg, pill_bg);
+
+                                            if let Some(cipher) = entry.cipher_label() {
+                                                ui.label(
+                                                    RichText::new(cipher)
+                                                        .font(regular_font(12.0))
+                                                        .color(palette.text_secondary),
+                                                );
+                                            }
+                                        },
+                                    );
+
+                                    // Row 3: Compact device node chips (/dev/sda  /dev/sg0)
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(row_w, 20.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            draw_mono_chip(ui, &entry.drive.block_device, &palette);
+                                            if let Some(ref sg) = entry.drive.sg_device {
+                                                draw_mono_chip(ui, sg, &palette);
+                                            }
+                                        },
+                                    );
+
+                                    // Row 4: Scannable Volume summary when unlocked
+                                    if entry.is_unlocked() {
+                                        if let Some(ref vol) = entry.volume {
+                                            ui.allocate_ui_with_layout(
+                                                Vec2::new(row_w, 20.0),
+                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                |ui| {
+                                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                                    let vol_name = vol
+                                                        .label
+                                                        .as_deref()
+                                                        .unwrap_or(vol.part_name.as_str());
+                                                    ui.label(
+                                                        RichText::new(vol_name)
+                                                            .font(bold_font(12.0))
+                                                            .color(palette.text_primary),
+                                                    );
+                                                    if let Some(ref fs) = vol.fs_type {
+                                                        draw_mono_chip(
+                                                            ui,
+                                                            &fs.to_ascii_uppercase(),
+                                                            &palette,
+                                                        );
+                                                    }
+                                                    let state_txt = if vol.mount_point.is_some() {
+                                                        "Mounted"
+                                                    } else {
+                                                        "Ready in Files"
+                                                    };
+                                                    ui.label(
+                                                        RichText::new(state_txt)
+                                                            .font(regular_font(11.5))
+                                                            .color(palette.text_muted),
+                                                    );
+                                                },
+                                            );
+                                        } else if entry.drive.has_partitions {
+                                            ui.label(
+                                                RichText::new("Partitions ready in Files")
+                                                    .font(regular_font(12.0))
+                                                    .color(palette.text_secondary),
+                                            );
+                                        }
+                                    }
+
+                                    if let Some(issue) = entry.setup_issue() {
+                                        let note = match issue {
+                                            SetupIssue::HelperNotFound => {
+                                                "Run ./install.sh once for non-root unlock"
+                                            }
+                                            SetupIssue::OpenDenied => {
+                                                "Run ./install.sh once (or replug drive)"
+                                            }
+                                            SetupIssue::RawIoDenied => {
+                                                "Run ./install.sh once to set CAP_SYS_RAWIO"
+                                            }
+                                        };
+                                        ui.label(
+                                            RichText::new(note)
+                                                .font(regular_font(11.5))
+                                                .color(palette.info),
+                                        );
+                                    }
+                                } else if self.busy {
+                                    ui.add_space(18.0);
+                                    ui.label(
+                                        RichText::new("Scanning USB Devices...")
+                                            .font(bold_font(15.5))
+                                            .color(palette.text_primary),
+                                    );
+                                    ui.label(
+                                        RichText::new("Looking for connected WD drives")
+                                            .font(regular_font(12.5))
+                                            .color(palette.text_secondary),
+                                    );
+                                } else {
+                                    ui.add_space(12.0);
+                                    ui.label(
+                                        RichText::new("No WD Drive Detected")
+                                            .font(bold_font(16.0))
+                                            .color(palette.text_primary),
+                                    );
+                                    ui.label(
+                                        RichText::new(
+                                            "Connect a Western Digital My Passport or My Book via USB to get started.",
+                                        )
+                                        .font(regular_font(12.5))
+                                        .color(palette.text_secondary),
+                                    );
+                                }
+                            });
+                        });
+                    });
+
+                body_ui.add_space(12.0);
+
+                // === State-Specific Action Area ===
+                let selected_snapshot = self.selected_drive().cloned();
+                match selected_snapshot {
+                    Some(entry) if entry.is_locked() && !self.hide_form_until_unlocked => {
+                        if let Some(hint) = entry.hint() {
+                            egui::Frame::NONE
+                                .fill(palette.recessed_bg)
+                                .stroke(Stroke::new(1.0_f32, palette.divider))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(egui::Margin::symmetric(12, 8))
+                                .show(&mut body_ui, |ui| {
+                                    let row_w = ui.available_width();
+                                    ui.set_min_width(row_w);
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(row_w, 18.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.spacing_mut().item_spacing.x = 7.0;
+                                            paint_status_icon(ui, StatusIcon::Info, palette.info);
+                                            ui.label(
+                                                RichText::new("Password hint:")
+                                                    .font(bold_font(12.0))
+                                                    .color(palette.text_secondary),
+                                            );
+                                            ui.label(
+                                                RichText::new(hint)
+                                                    .font(regular_font(12.0))
+                                                    .color(palette.text_primary),
+                                            );
+                                        },
+                                    );
+                                });
+                            body_ui.add_space(11.0);
+                        }
+
+                        body_ui.label(
+                            RichText::new("Drive Password")
+                                .font(bold_font(12.0))
+                                .color(palette.text_secondary),
+                        );
+                        body_ui.add_space(6.0);
+
+                        let input_id = body_ui.id().with("wd_pw_input");
+                        let has_focus = ctx.memory(|m| m.has_focus(input_id));
+                        let border_color = if has_focus {
+                            palette.input_focus
+                        } else {
+                            palette.input_border
+                        };
+
+                        egui::Frame::NONE
+                            .fill(palette.input_bg)
+                            .stroke(Stroke::new(
+                                if has_focus { 1.6_f32 } else { 1.0_f32 },
+                                border_color,
+                            ))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(12, 7))
+                            .show(&mut body_ui, |ui| {
+                                let row_w = ui.available_width();
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(row_w, 26.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        let edit_w = (ui.available_width() - 34.0).max(120.0);
+                                        let edit = egui::TextEdit::singleline(&mut *self.password)
+                                            .id(input_id)
+                                            .frame(false)
+                                            .password(!self.show_password)
+                                            .font(regular_font(14.0))
+                                            .hint_text(
+                                                RichText::new("Enter your WD disk password")
+                                                    .color(palette.text_muted),
+                                            )
+                                            .desired_width(edit_w)
+                                            .interactive(!self.busy);
+                                        let resp = ui.add(edit);
+                                        if self.focus_password_next_frame && !self.busy {
+                                            resp.request_focus();
+                                            self.focus_password_next_frame = false;
+                                        }
+                                        if resp.lost_focus()
+                                            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                            && !self.busy
+                                            && !self.password.is_empty()
+                                        {
+                                            submit_unlock = true;
+                                        }
+
+                                        let eye_resp = paint_eye_button(
+                                            ui,
+                                            self.show_password,
+                                            palette.text_secondary,
+                                            palette.secondary_hover,
+                                        )
+                                        .on_hover_text(if self.show_password {
+                                            "Hide password"
+                                        } else {
+                                            "Show password"
+                                        });
+                                        if !self.busy && eye_resp.clicked() {
+                                            self.show_password = !self.show_password;
+                                        }
+                                    },
+                                );
+                            });
+
+                        body_ui.add_space(13.0);
+                        let full_w = body_ui.available_width();
+                        let can_unlock = !self.busy && !self.password.is_empty();
+                        if primary_wd_button(
+                            &mut body_ui,
+                            "Unlock Drive",
+                            Some(ButtonIcon::Unlock),
+                            can_unlock,
+                            full_w,
+                            &palette,
+                        )
+                        .clicked()
+                        {
+                            submit_unlock = true;
+                        }
+                    }
+                    Some(entry) if entry.is_unlocked() => {
+                        if entry.drive.has_partitions {
+                            let vol_desc = match entry.volume.as_ref().and_then(|v| v.label.as_deref()) {
+                                Some(lbl) => format!(
+                                    "Volume \"{lbl}\" is ready to browse. Hardware encryption re-locks automatically when ejected or disconnected."
+                                ),
+                                None => "Your drive is ready to browse. Hardware encryption re-locks automatically when ejected or disconnected.".to_string(),
+                            };
+
+                            paint_accent_card(&mut body_ui, palette.success, &palette, |ui| {
+                                let row_w = ui.available_width();
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(row_w, 20.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 7.0;
+                                        paint_status_icon(ui, StatusIcon::Check, palette.success);
+                                        ui.label(
+                                            RichText::new("Drive Unlocked & Ready")
+                                                .font(bold_font(13.5))
+                                                .color(palette.text_primary),
+                                        );
+                                    },
+                                );
+                                ui.add_space(5.0);
+                                ui.label(
+                                    RichText::new(vol_desc)
+                                        .font(regular_font(12.2))
+                                        .color(palette.text_secondary),
+                                );
+                            });
+
+                            body_ui.add_space(14.0);
+                            let full_w = body_ui.available_width();
+                            if let Some(ref vol) = entry.volume {
+                                let open_label = match vol.label.as_deref() {
+                                    Some(lbl) => format!("Open {lbl} in Files"),
+                                    None => "Open in Files".to_string(),
+                                };
+                                body_ui.allocate_ui_with_layout(
+                                    Vec2::new(full_w, 40.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 10.0;
+                                        let close_w = 108.0;
+                                        let open_w = (full_w - close_w - 10.0).max(160.0);
+                                        if primary_wd_button(
+                                            ui,
+                                            &open_label,
+                                            Some(ButtonIcon::Folder),
+                                            !self.busy,
+                                            open_w,
+                                            &palette,
+                                        )
+                                        .clicked()
+                                        {
+                                            submit_open_part = Some(vol.part_name.clone());
+                                        }
+                                        if secondary_button(ui, "Done", true, close_w, &palette)
+                                            .clicked()
+                                        {
+                                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                        }
+                                    },
+                                );
+                            } else if secondary_button(&mut body_ui, "Done", true, full_w, &palette)
+                                .clicked()
+                            {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                        } else {
+                            paint_accent_card(&mut body_ui, palette.info, &palette, |ui| {
+                                let row_w = ui.available_width();
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(row_w, 20.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 7.0;
+                                        paint_status_icon(ui, StatusIcon::Info, palette.info);
+                                        ui.label(
+                                            RichText::new("Partitions Not Scanned Yet")
+                                                .font(bold_font(13.5))
+                                                .color(palette.text_primary),
+                                        );
+                                    },
+                                );
+                                ui.add_space(5.0);
+                                ui.label(
+                                    RichText::new(
+                                        "Hardware encryption is unlocked, but Linux has not exposed the volume yet. Click Rescan Partitions below.",
+                                    )
+                                    .font(regular_font(12.2))
+                                    .color(palette.text_secondary),
+                                );
+                            });
+
+                            body_ui.add_space(14.0);
+                            let full_w = body_ui.available_width();
+                            if primary_wd_button(
+                                &mut body_ui,
+                                "Rescan Partitions",
+                                Some(ButtonIcon::Scan),
+                                !self.busy,
+                                full_w,
+                                &palette,
+                            )
+                            .clicked()
+                            {
+                                submit_rescan = true;
+                            }
+                        }
+                    }
+                    Some(entry) if entry.is_blocked() => {
+                        paint_accent_card(&mut body_ui, palette.error, &palette, |ui| {
+                            let row_w = ui.available_width();
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(row_w, 20.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 7.0;
+                                    paint_status_icon(ui, StatusIcon::Cross, palette.error);
+                                    ui.label(
+                                        RichText::new("Too Many Failed Attempts")
+                                            .font(bold_font(13.5))
+                                            .color(palette.error),
+                                    );
+                                },
+                            );
+                            ui.add_space(5.0);
+                            ui.label(
+                                RichText::new(
+                                    "Western Digital drive firmware blocks further unlock attempts after 5 consecutive wrong passwords. Physically unplug the USB cable and reconnect the drive to reset.",
+                                )
+                                .font(regular_font(12.2))
+                                .color(palette.text_secondary),
+                            );
+                        });
+
+                        body_ui.add_space(14.0);
+                        let full_w = body_ui.available_width();
+                        if secondary_button(&mut body_ui, "Check Again", !self.busy, full_w, &palette)
+                            .clicked()
+                        {
+                            trigger_refresh = true;
+                        }
+                    }
+                    Some(_) => {}
+                    None => {
+                        paint_accent_card(&mut body_ui, palette.wd_blue, &palette, |ui| {
+                            ui.label(
+                                RichText::new("Quick Start")
+                                    .font(bold_font(12.5))
+                                    .color(palette.text_primary),
+                            );
+                            ui.add_space(6.0);
+                            for (num, text) in [
+                                ("1", "Connect your WD My Passport or My Book via USB"),
+                                ("2", "Enter your hardware password — no sudo required"),
+                                ("3", "Volume rescans and mounts directly in Files"),
+                            ] {
+                                let row_w = ui.available_width();
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(row_w, 20.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        let (num_rect, _) =
+                                            ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                                        ui.painter().circle_filled(
+                                            num_rect.center(),
+                                            8.0_f32,
+                                            palette.info_bg,
+                                        );
+                                        ui.painter().text(
+                                            num_rect.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            num,
+                                            bold_font(10.0),
+                                            palette.info,
+                                        );
+                                        ui.label(
+                                            RichText::new(text)
+                                                .font(regular_font(12.0))
+                                                .color(palette.text_secondary),
+                                        );
+                                    },
+                                );
+                                ui.add_space(2.0);
+                            }
+                        });
+
+                        body_ui.add_space(14.0);
+                        let full_w = body_ui.available_width();
+                        if primary_wd_button(
+                            &mut body_ui,
+                            "Scan for WD Drives",
+                            Some(ButtonIcon::Scan),
+                            !self.busy,
+                            full_w,
+                            &palette,
+                        )
+                        .clicked()
+                        {
+                            trigger_refresh = true;
+                        }
+                    }
+                }
+
+                // === Transient Status / Busy Indicator ===
+                body_ui.add_space(10.0);
+                if self.busy {
+                    let row_w = body_ui.available_width();
+                    body_ui.allocate_ui_with_layout(
+                        Vec2::new(row_w, 20.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.spinner();
+                            ui.label(
+                                RichText::new(&self.busy_label)
+                                    .font(regular_font(12.2))
+                                    .color(palette.info),
+                            );
+                        },
+                    );
+                } else if let Some((tone, ref text)) = self.status_banner {
+                    let (icon, color) = match tone {
+                        StatusTone::Success => (StatusIcon::Check, palette.success),
+                        StatusTone::Error => (StatusIcon::Cross, palette.error),
+                        StatusTone::Info => (StatusIcon::Info, palette.info),
+                    };
+                    let row_w = body_ui.available_width();
+                    body_ui.allocate_ui_with_layout(
+                        Vec2::new(row_w, 20.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            paint_status_icon(ui, icon, color);
+                            ui.label(RichText::new(text).font(bold_font(12.2)).color(color));
+                        },
+                    );
+                }
+
+                // === 3. Subtle Footer Bar ===
+                let footer_rect = Rect::from_min_max(
+                    Pos2::new(window_rect.left(), window_rect.bottom() - footer_h),
+                    window_rect.max,
+                );
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(footer_rect.left() + 18.0, footer_rect.top()),
+                        Pos2::new(footer_rect.right() - 18.0, footer_rect.top()),
+                    ],
+                    Stroke::new(1.0_f32, palette.divider),
+                );
+                let mut footer_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(footer_rect.shrink2(Vec2::new(18.0, 0.0)))
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                footer_ui.label(
+                    RichText::new("Non-root hardware unlock  •  SG_IO + UDisks2")
+                        .font(regular_font(10.5))
+                        .color(palette.text_muted),
+                );
+                footer_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("v{VERSION}"))
+                            .font(mono_font(10.5))
+                            .color(palette.text_muted),
+                    );
+                });
+
+                // Outer hairline perimeter stroke
+                ui.painter().rect_stroke(
+                    window_rect,
+                    outer_radius,
+                    Stroke::new(1.0_f32, palette.window_border),
+                    StrokeKind::Inside,
+                );
+            });
+
+        if trigger_refresh {
+            self.start_refresh(ctx, true);
+        } else if submit_unlock {
+            self.start_unlock(ctx);
+        } else if submit_rescan {
+            self.start_rescan(ctx);
+        } else if let Some(part_name) = submit_open_part {
+            self.start_open_files(ctx, part_name);
+        }
+
+        self.handle_screenshot_lifecycle(ctx);
+    }
+}
+
+/// Generate a crisp 32x32 RGBA WD blue padlock icon in memory.
+fn build_app_icon() -> egui::IconData {
+    let size = 32usize;
+    let mut rgba = vec![0u8; size * size * 4];
+    for y in 0..size {
+        for x in 0..size {
+            let dx = x as f32 - 15.5;
+            let dy = y as f32 - 15.5;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let idx = (y * size + x) * 4;
+            if dist <= 14.8 {
+                rgba[idx] = 0;
+                rgba[idx + 1] = 103;
+                rgba[idx + 2] = 179;
+                rgba[idx + 3] = 255;
+
+                let in_body = (9..=22).contains(&x) && (15..=24).contains(&y);
+                let sx = x as f32 - 15.5;
+                let sy = y as f32 - 14.5;
+                let sdist = (sx * sx + sy * sy).sqrt();
+                let in_shackle = y <= 15 && (3.6..=6.2).contains(&sdist);
+
+                if in_body || in_shackle {
+                    rgba[idx] = 248;
+                    rgba[idx + 1] = 250;
+                    rgba[idx + 2] = 255;
+                    rgba[idx + 3] = 255;
+                }
+                let kx = x as f32 - 15.5;
+                let ky = y as f32 - 19.5;
+                if (kx * kx + ky * ky).sqrt() <= 1.8 {
+                    rgba[idx] = 0;
+                    rgba[idx + 1] = 103;
+                    rgba[idx + 2] = 179;
+                    rgba[idx + 3] = 255;
+                }
+            }
+        }
+    }
+    egui::IconData {
+        rgba,
+        width: size as u32,
+        height: size as u32,
+    }
+}
+
+pub fn run_gui(opts: GuiOptions) -> Result<(), eframe::Error> {
+    let guard = if opts.screenshot_path.is_none() && opts.preview.is_none() {
+        match single_instance::acquire() {
+            InstanceAcquire::Primary(g) => Some(g),
+            InstanceAcquire::AlreadyRunning => {
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("WD Security — Disk Unlocker")
+            .with_app_id("wd-unlocker")
+            .with_inner_size([520.0, 492.0])
+            .with_resizable(false)
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_icon(Arc::new(build_app_icon())),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "WD Security — Disk Unlocker",
+        options,
+        Box::new(move |cc| Ok(Box::new(WdUnlockerApp::new(cc, opts, guard)))),
+    )
+}

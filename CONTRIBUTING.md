@@ -10,8 +10,8 @@ If you find a bug, please open an issue with:
 - A clear, descriptive title
 - Steps to reproduce the issue
 - Expected vs actual behavior
-- Your environment (OS version, Python version, etc.)
-- Any relevant error messages or logs
+- Your environment (Linux distribution, kernel version, Rust version, WD drive model)
+- Any relevant error messages or logs (e.g. `wd-unlocker list`, `lsblk`)
 
 ### Suggesting Enhancements
 
@@ -25,7 +25,7 @@ Enhancement suggestions are welcome! Please:
 
 1. **Fork the repository** and create your branch from `main`
 2. **Make your changes** following the code style guidelines
-3. **Test your changes** thoroughly
+3. **Test your changes** thoroughly (`cargo test --workspace`)
 4. **Update documentation** if needed
 5. **Commit your changes** with clear, descriptive messages
 6. **Push to your fork** and submit a pull request
@@ -34,33 +34,40 @@ Enhancement suggestions are welcome! Please:
 
 - Keep changes focused and atomic
 - Write clear commit messages
-- Update README.md if you change functionality
-- Ensure the application still works as expected
-- Test on Ubuntu/Debian if possible
+- Keep `wd-unlocker-helper` minimal (no GUI or D-Bus dependencies)
+- Update `README.md` / `CHANGELOG.md` if you change functionality
+- Ensure `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` pass
 
 ### Code Style
 
-- Follow PEP 8 for Python code
-- Use meaningful variable and function names
-- Add comments for complex logic
-- Keep functions focused and concise
+- Format Rust code with `cargo fmt --all`
+- Keep `cargo clippy --workspace --all-targets -- -D warnings` clean
+- Zeroize secrets (`zeroize::Zeroizing`) and never pass passwords via argv, environment variables, or shell strings
+- Keep functions focused and well-tested
 
 ### Development Setup
 
 1. Clone the repository:
    ```bash
-   git clone https://github.com/gautam-chauhan/wd-unlocker.git
+   git clone https://github.com/gautamchauhan/wd-unlocker.git
    cd wd-unlocker
    ```
 
-2. Install dependencies:
+2. Build and run tests:
+   ```bash
+   cargo test --workspace
+   cargo clippy --workspace --all-targets -- -D warnings
+   ```
+
+3. Install binaries, udev rule, and `CAP_SYS_RAWIO` helper once (for non-root hardware testing):
    ```bash
    ./install.sh
    ```
 
-3. Make your changes and test:
+4. Run locally during development:
    ```bash
-   ./wd_unlocker_gui.py
+   cargo run -p wd-unlocker
+   cargo run -p wd-unlocker -- --preview locked-filled --theme dark
    ```
 
 ## Code of Conduct

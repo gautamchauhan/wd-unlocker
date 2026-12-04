@@ -1,0 +1,134 @@
+mod cli;
+mod gui;
+mod single_instance;
+mod udisks;
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use gui::{GuiOptions, PreviewMode, ThemeOverride};
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub fn print_usage() {
+    println!(
+        "\
+wd-unlocker {VERSION} — Unlock Western Digital hardware-encrypted drives on Linux
+
+USAGE:
+    wd-unlocker [GUI OPTIONS]                Launch the GUI application
+    wd-unlocker list [--json]                List detected WD drives and their lock state
+    wd-unlocker status [OPTIONS]             Query hardware encryption status and hint
+    wd-unlocker unlock [OPTIONS]             Unlock a locked WD drive and rescan partitions
+    wd-unlocker rescan [OPTIONS]             Rescan partition table of an unlocked WD drive
+
+CLI OPTIONS:
+    -d, --device <PATH>     Target drive (/dev/sdX or /dev/sgN)
+        --password-stdin    Read unlock password from stdin (for unlock)
+        --json              Emit machine-readable JSON output (for list/status)
+
+GUI OPTIONS:
+        --theme <dark|light>                 Override system light/dark theme
+        --screenshot <FILE.png>              Capture a PNG screenshot of the window and exit
+        --preview <locked|locked-filled|locked-error|unlocked|blocked|empty>
+                                             Render a preview state (useful with --screenshot)
+
+    -h, --help              Print this help message
+    -V, --version           Print version information"
+    );
+}
+
+fn parse_gui_options(args: &[String]) -> Result<GuiOptions, String> {
+    let mut opts = GuiOptions::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--screenshot" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err("--screenshot requires an output PNG file path".to_string());
+                }
+                opts.screenshot_path = Some(PathBuf::from(&args[i]));
+            }
+            "--preview" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err(
+                        "--preview requires a state: locked, unlocked, blocked, or empty"
+                            .to_string(),
+                    );
+                }
+                opts.preview = Some(match args[i].as_str() {
+                    "locked" => PreviewMode::Locked,
+                    "locked-filled" => PreviewMode::LockedFilled,
+                    "locked-error" => PreviewMode::LockedError,
+                    "unlocked" => PreviewMode::Unlocked,
+                    "blocked" => PreviewMode::Blocked,
+                    "empty" => PreviewMode::Empty,
+                    other => {
+                        return Err(format!(
+                            "unknown --preview state '{other}' (expected locked, locked-filled, locked-error, unlocked, blocked, or empty)"
+                        ));
+                    }
+                });
+            }
+            "--theme" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err("--theme requires 'dark' or 'light'".to_string());
+                }
+                opts.theme = Some(match args[i].as_str() {
+                    "dark" => ThemeOverride::Dark,
+                    "light" => ThemeOverride::Light,
+                    other => {
+                        return Err(format!(
+                            "unknown --theme '{other}' (expected dark or light)"
+                        ));
+                    }
+                });
+            }
+            other => return Err(format!("unknown command or option: {other}")),
+        }
+        i += 1;
+    }
+    Ok(opts)
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() {
+        return match gui::run_gui(GuiOptions::default()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("Error launching GUI: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    match args[0].as_str() {
+        "-h" | "--help" | "help" => {
+            print_usage();
+            ExitCode::SUCCESS
+        }
+        "-V" | "--version" => {
+            println!("wd-unlocker {VERSION}");
+            ExitCode::SUCCESS
+        }
+        "list" | "status" | "unlock" | "rescan" => cli::run_cli(&args),
+        _ => match parse_gui_options(&args) {
+            Ok(opts) => match gui::run_gui(opts) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("Error launching GUI: {e}");
+                    ExitCode::FAILURE
+                }
+            },
+            Err(msg) => {
+                eprintln!("Error: {msg}\n");
+                print_usage();
+                ExitCode::from(2)
+            }
+        },
+    }
+}

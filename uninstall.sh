@@ -1,27 +1,43 @@
-#!/bin/bash
+#!/usr/bin/env bash
 
 # Uninstall script for WD Unlocker
+
+set -euo pipefail
 
 echo "======================================"
 echo "WD Unlocker Uninstall Script"
 echo "======================================"
 echo ""
 
-# Remove desktop entry
-if [ -f "$HOME/.local/share/applications/wd-unlocker.desktop" ]; then
+DESKTOP_FILE="$HOME/.local/share/applications/wd-unlocker.desktop"
+if [ -f "$DESKTOP_FILE" ]; then
     echo "Removing desktop entry..."
-    rm "$HOME/.local/share/applications/wd-unlocker.desktop"
+    rm -f "$DESKTOP_FILE"
 fi
 
-# Option to remove wdpass
-read -p "Do you want to remove wdpass utility? (y/N): " -n 1 -r
-echo
-if [[ $REPLY =~ ^[Yy]$ ]]; then
-    pipx uninstall wdpass 2>/dev/null || echo "wdpass not found in pipx"
-    echo "wdpass removed."
+BIN_PATH="/usr/local/bin/wd-unlocker"
+HELPER_PATH="/usr/local/libexec/wd-unlocker-helper"
+UDEV_RULE="/etc/udev/rules.d/70-wd-unlocker.rules"
+
+NEEDS_SUDO=0
+for p in "$BIN_PATH" "$HELPER_PATH" "$UDEV_RULE"; do
+    if [ -e "$p" ]; then
+        NEEDS_SUDO=1
+        break
+    fi
+done
+
+if [ "$NEEDS_SUDO" -eq 1 ]; then
+    echo "Removing system binaries and udev rule (requires sudo)..."
+    [ -e "$BIN_PATH" ] && sudo rm -f "$BIN_PATH"
+    [ -e "$HELPER_PATH" ] && sudo rm -f "$HELPER_PATH"
+    if [ -e "$UDEV_RULE" ]; then
+        sudo rm -f "$UDEV_RULE"
+        sudo udevadm control --reload-rules
+        sudo udevadm trigger --subsystem-match=scsi_generic
+    fi
 fi
 
 echo ""
 echo "WD Unlocker has been uninstalled."
-echo "Note: System dependencies (python3-gi, etc.) were not removed."
 echo ""
