@@ -37,7 +37,7 @@ CLI OPTIONS:
 GUI OPTIONS:
         --theme <dark|light>                 Override system light/dark theme
         --screenshot <FILE.png>              Capture a PNG screenshot of the window and exit
-        --preview <locked|locked-filled|locked-error|unlocked|nolock|set-password|change-password|disable-password|blocked|empty>
+        --preview <locked|locked-filled|locked-error|unlocked|unlocked-warning|nolock|set-password|change-password|disable-password|blocked|empty>
                                              Render a preview state (useful with --screenshot)
 
     -h, --help              Print this help message
@@ -65,7 +65,7 @@ fn parse_gui_options(args: &[String]) -> Result<GuiOptions, String> {
                 i += 1;
                 if i >= args.len() {
                     return Err(
-                        "--preview requires a state: locked, locked-filled, locked-error, unlocked, nolock, set-password, change-password, disable-password, blocked, or empty"
+                        "--preview requires a state: locked, locked-filled, locked-error, unlocked, unlocked-warning, nolock, set-password, change-password, disable-password, blocked, or empty"
                             .to_string(),
                     );
                 }
@@ -74,6 +74,7 @@ fn parse_gui_options(args: &[String]) -> Result<GuiOptions, String> {
                     "locked-filled" => PreviewMode::LockedFilled,
                     "locked-error" => PreviewMode::LockedError,
                     "unlocked" => PreviewMode::Unlocked,
+                    "unlocked-warning" => PreviewMode::UnlockedWarning,
                     "nolock" => PreviewMode::NoLock,
                     "set-password" => PreviewMode::SetPassword,
                     "change-password" => PreviewMode::ChangePassword,
@@ -82,7 +83,7 @@ fn parse_gui_options(args: &[String]) -> Result<GuiOptions, String> {
                     "empty" => PreviewMode::Empty,
                     other => {
                         return Err(format!(
-                            "unknown --preview state '{other}' (expected locked, locked-filled, locked-error, unlocked, nolock, set-password, change-password, disable-password, blocked, or empty)"
+                            "unknown --preview state '{other}' (expected locked, locked-filled, locked-error, unlocked, unlocked-warning, nolock, set-password, change-password, disable-password, blocked, or empty)"
                         ));
                     }
                 });

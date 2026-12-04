@@ -32,6 +32,7 @@ pub enum PreviewMode {
     LockedFilled,
     LockedError,
     Unlocked,
+    UnlockedWarning,
     NoLock,
     SetPassword,
     ChangePassword,
@@ -460,6 +461,7 @@ fn build_preview_drives(mode: PreviewMode) -> Vec<DriveEntry> {
     let unlocked = matches!(
         mode,
         PreviewMode::Unlocked
+            | PreviewMode::UnlockedWarning
             | PreviewMode::NoLock
             | PreviewMode::SetPassword
             | PreviewMode::ChangePassword
@@ -483,7 +485,10 @@ fn build_preview_drives(mode: PreviewMode) -> Vec<DriveEntry> {
             Some("My favorite mountain trail".to_string()),
             None,
         ),
-        PreviewMode::Unlocked | PreviewMode::ChangePassword | PreviewMode::DisablePassword => (
+        PreviewMode::Unlocked
+        | PreviewMode::UnlockedWarning
+        | PreviewMode::ChangePassword
+        | PreviewMode::DisablePassword => (
             SecurityStatus::Unlocked,
             Some("My favorite mountain trail".to_string()),
             Some(VolumeInfo {
@@ -507,7 +512,7 @@ fn build_preview_drives(mode: PreviewMode) -> Vec<DriveEntry> {
         PreviewMode::Empty => unreachable!(),
     };
 
-    vec![DriveEntry {
+    let mut entries = vec![DriveEntry {
         drive,
         probe: DriveProbeState::Hardware(ProbeResult {
             status,
@@ -515,7 +520,31 @@ fn build_preview_drives(mode: PreviewMode) -> Vec<DriveEntry> {
             hint,
         }),
         volume,
-    }]
+    }];
+
+    if mode == PreviewMode::UnlockedWarning {
+        entries.push(DriveEntry {
+            drive: DetectedDrive {
+                block_device: "/dev/sdb".to_string(),
+                block_name: "sdb".to_string(),
+                sg_device: Some("/dev/sg1".to_string()),
+                model: "My Book 25EE".to_string(),
+                serial: Some("0000000000000001".to_string()),
+                size_sectors: 7_814_037_168,
+                usb_vid: Some("1058".to_string()),
+                usb_pid: Some("25ee".to_string()),
+                has_partitions: false,
+            },
+            probe: DriveProbeState::Hardware(ProbeResult {
+                status: SecurityStatus::Locked,
+                cipher: CipherId::Aes256Xts,
+                hint: Some("Backup archive".to_string()),
+            }),
+            volume: None,
+        });
+    }
+
+    entries
 }
 
 fn save_screenshot_png(path: &Path, image: &egui::ColorImage) -> Result<(), String> {
@@ -587,13 +616,16 @@ impl WdUnlockerApp {
         ) {
             initial_password.push_str("preview-pass");
         }
-        let initial_banner = if opts.preview == Some(PreviewMode::LockedError) {
-            Some((
+        let initial_banner = match opts.preview {
+            Some(PreviewMode::LockedError) => Some((
                 StatusTone::Error,
                 "Incorrect password. Please try again.".to_string(),
-            ))
-        } else {
-            None
+            )),
+            Some(PreviewMode::UnlockedWarning) => Some((
+                StatusTone::Info,
+                "Password changed, but updating the stored hint failed: SCSI check condition (status=0x02, sense_key=0x05, asc=0x26, ascq=0x02).".to_string(),
+            )),
+            _ => None,
         };
 
         let initial_panel = match opts.preview {
@@ -2440,11 +2472,20 @@ impl eframe::App for WdUnlockerApp {
                     Pos2::new(window_rect.left() + 20.0, header_rect.bottom() + 14.0),
                     Pos2::new(window_rect.right() - 20.0, window_rect.bottom() - footer_h - 6.0),
                 );
-                let mut body_ui = ui.new_child(
+                let mut body_outer_ui = ui.new_child(
                     egui::UiBuilder::new()
                         .max_rect(body_rect)
                         .layout(egui::Layout::top_down(egui::Align::Min)),
                 );
+
+                egui::ScrollArea::vertical()
+                    .id_salt("wd_main_body_scroll")
+                    .max_height(body_rect.height())
+                    .auto_shrink([false, false])
+                    .scroll_bar_visibility(
+                        egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                    )
+                    .show(&mut body_outer_ui, |body_ui| {
 
                 let in_sub_panel = match self.active_panel {
                     ActivePanel::Main => false,
@@ -2521,7 +2562,7 @@ impl eframe::App for WdUnlockerApp {
                             .stroke(Stroke::new(1.0_f32, palette.card_border))
                             .corner_radius(CornerRadius::same(10))
                             .inner_margin(egui::Margin::symmetric(14, 9))
-                            .show(&mut body_ui, |ui| {
+                            .show(body_ui, |ui| {
                                 let row_w = ui.available_width();
                                 ui.allocate_ui_with_layout(
                                     Vec2::new(row_w, 22.0),
@@ -2568,7 +2609,7 @@ impl eframe::App for WdUnlockerApp {
                     .stroke(Stroke::new(1.0_f32, palette.card_border))
                     .corner_radius(CornerRadius::same(12))
                     .inner_margin(egui::Margin::symmetric(16, 14))
-                    .show(&mut body_ui, |ui| {
+                    .show(body_ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 14.0;
@@ -2828,7 +2869,7 @@ impl eframe::App for WdUnlockerApp {
                             ))
                             .corner_radius(CornerRadius::same(8))
                             .inner_margin(egui::Margin::symmetric(12, 6))
-                            .show(&mut body_ui, |ui| {
+                            .show(body_ui, |ui| {
                                 let row_w = ui.available_width();
                                 ui.allocate_ui_with_layout(
                                     Vec2::new(row_w, 24.0),
@@ -2927,7 +2968,7 @@ impl eframe::App for WdUnlockerApp {
                             ))
                             .corner_radius(CornerRadius::same(8))
                             .inner_margin(egui::Margin::symmetric(12, 6))
-                            .show(&mut body_ui, |ui| {
+                            .show(body_ui, |ui| {
                                 let row_w = ui.available_width();
                                 ui.allocate_ui_with_layout(
                                     Vec2::new(row_w, 24.0),
@@ -3014,7 +3055,7 @@ impl eframe::App for WdUnlockerApp {
                             ))
                             .corner_radius(CornerRadius::same(8))
                             .inner_margin(egui::Margin::symmetric(12, 6))
-                            .show(&mut body_ui, |ui| {
+                            .show(body_ui, |ui| {
                                 let row_w = ui.available_width();
                                 ui.allocate_ui_with_layout(
                                     Vec2::new(row_w, 24.0),
@@ -3122,7 +3163,7 @@ impl eframe::App for WdUnlockerApp {
                             ))
                             .corner_radius(CornerRadius::same(8))
                             .inner_margin(egui::Margin::symmetric(12, 4))
-                            .show(&mut body_ui, |ui| {
+                            .show(body_ui, |ui| {
                                 let row_w = ui.available_width();
                                 ui.allocate_ui_with_layout(
                                     Vec2::new(row_w, 24.0),
@@ -3200,7 +3241,7 @@ impl eframe::App for WdUnlockerApp {
                             ))
                             .corner_radius(CornerRadius::same(8))
                             .inner_margin(egui::Margin::symmetric(12, 4))
-                            .show(&mut body_ui, |ui| {
+                            .show(body_ui, |ui| {
                                 let row_w = ui.available_width();
                                 ui.allocate_ui_with_layout(
                                     Vec2::new(row_w, 24.0),
@@ -3281,7 +3322,7 @@ impl eframe::App for WdUnlockerApp {
                             ))
                             .corner_radius(CornerRadius::same(8))
                             .inner_margin(egui::Margin::symmetric(12, 4))
-                            .show(&mut body_ui, |ui| {
+                            .show(body_ui, |ui| {
                                 let row_w = ui.available_width();
                                 ui.allocate_ui_with_layout(
                                     Vec2::new(row_w, 24.0),
@@ -3375,7 +3416,7 @@ impl eframe::App for WdUnlockerApp {
                             ))
                             .corner_radius(CornerRadius::same(8))
                             .inner_margin(egui::Margin::symmetric(12, 4))
-                            .show(&mut body_ui, |ui| {
+                            .show(body_ui, |ui| {
                                 let row_w = ui.available_width();
                                 ui.allocate_ui_with_layout(
                                     Vec2::new(row_w, 24.0),
@@ -3450,7 +3491,7 @@ impl eframe::App for WdUnlockerApp {
                         );
                         body_ui.add_space(10.0);
 
-                        paint_accent_card(&mut body_ui, palette.warn, &palette, |ui| {
+                        paint_accent_card(body_ui, palette.warn, &palette, |ui| {
                             let row_w = ui.available_width();
                             ui.allocate_ui_with_layout(
                                 Vec2::new(row_w, 20.0),
@@ -3498,7 +3539,7 @@ impl eframe::App for WdUnlockerApp {
                             ))
                             .corner_radius(CornerRadius::same(8))
                             .inner_margin(egui::Margin::symmetric(12, 6))
-                            .show(&mut body_ui, |ui| {
+                            .show(body_ui, |ui| {
                                 let row_w = ui.available_width();
                                 ui.allocate_ui_with_layout(
                                     Vec2::new(row_w, 24.0),
@@ -3584,7 +3625,7 @@ impl eframe::App for WdUnlockerApp {
                                 .stroke(Stroke::new(1.0_f32, palette.divider))
                                 .corner_radius(CornerRadius::same(8))
                                 .inner_margin(egui::Margin::symmetric(12, 8))
-                                .show(&mut body_ui, |ui| {
+                                .show(body_ui, |ui| {
                                     let row_w = ui.available_width();
                                     ui.set_min_width(row_w);
                                     ui.allocate_ui_with_layout(
@@ -3632,7 +3673,7 @@ impl eframe::App for WdUnlockerApp {
                             ))
                             .corner_radius(CornerRadius::same(8))
                             .inner_margin(egui::Margin::symmetric(12, 7))
-                            .show(&mut body_ui, |ui| {
+                            .show(body_ui, |ui| {
                                 let row_w = ui.available_width();
                                 ui.allocate_ui_with_layout(
                                     Vec2::new(row_w, 26.0),
@@ -3685,7 +3726,7 @@ impl eframe::App for WdUnlockerApp {
                         let full_w = body_ui.available_width();
                         let can_unlock = !self.busy && !self.password.is_empty();
                         if primary_wd_button(
-                            &mut body_ui,
+                            body_ui,
                             "Unlock Drive",
                             Some(ButtonIcon::Unlock),
                             can_unlock,
@@ -3718,7 +3759,7 @@ impl eframe::App for WdUnlockerApp {
                                 ("Drive Unlocked & Ready", desc)
                             };
 
-                            paint_accent_card(&mut body_ui, palette.success, &palette, |ui| {
+                            paint_accent_card(body_ui, palette.success, &palette, |ui| {
                                 let row_w = ui.available_width();
                                 ui.allocate_ui_with_layout(
                                     Vec2::new(row_w, 20.0),
@@ -3774,7 +3815,7 @@ impl eframe::App for WdUnlockerApp {
                                         }
                                     },
                                 );
-                            } else if secondary_button(&mut body_ui, "Done", true, full_w, &palette)
+                            } else if secondary_button(body_ui, "Done", true, full_w, &palette)
                                 .clicked()
                             {
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -3783,7 +3824,7 @@ impl eframe::App for WdUnlockerApp {
                             if is_no_lock {
                                 body_ui.add_space(10.0);
                                 if secondary_button(
-                                    &mut body_ui,
+                                    body_ui,
                                     "Set Password Lock",
                                     !self.busy,
                                     full_w,
@@ -3828,7 +3869,7 @@ impl eframe::App for WdUnlockerApp {
                             }
                         } else {
                             let is_no_lock = entry.is_no_lock();
-                            paint_accent_card(&mut body_ui, palette.info, &palette, |ui| {
+                            paint_accent_card(body_ui, palette.info, &palette, |ui| {
                                 let row_w = ui.available_width();
                                 ui.allocate_ui_with_layout(
                                     Vec2::new(row_w, 20.0),
@@ -3856,7 +3897,7 @@ impl eframe::App for WdUnlockerApp {
                             body_ui.add_space(12.0);
                             let full_w = body_ui.available_width();
                             if primary_wd_button(
-                                &mut body_ui,
+                                body_ui,
                                 "Rescan Partitions",
                                 Some(ButtonIcon::Scan),
                                 !self.busy,
@@ -3870,7 +3911,7 @@ impl eframe::App for WdUnlockerApp {
                             if is_no_lock {
                                 body_ui.add_space(10.0);
                                 if secondary_button(
-                                    &mut body_ui,
+                                    body_ui,
                                     "Set Password Lock",
                                     !self.busy,
                                     full_w,
@@ -3916,7 +3957,7 @@ impl eframe::App for WdUnlockerApp {
                         }
                     }
                     Some(entry) if entry.is_blocked() => {
-                        paint_accent_card(&mut body_ui, palette.error, &palette, |ui| {
+                        paint_accent_card(body_ui, palette.error, &palette, |ui| {
                             let row_w = ui.available_width();
                             ui.allocate_ui_with_layout(
                                 Vec2::new(row_w, 20.0),
@@ -3943,7 +3984,7 @@ impl eframe::App for WdUnlockerApp {
 
                         body_ui.add_space(14.0);
                         let full_w = body_ui.available_width();
-                        if secondary_button(&mut body_ui, "Check Again", !self.busy, full_w, &palette)
+                        if secondary_button(body_ui, "Check Again", !self.busy, full_w, &palette)
                             .clicked()
                         {
                             trigger_refresh = true;
@@ -3961,7 +4002,7 @@ impl eframe::App for WdUnlockerApp {
                                     "This drive reported an unexpected hardware security state. Reconnect the drive and click Refresh.",
                                 ),
                             };
-                            paint_accent_card(&mut body_ui, palette.info, &palette, |ui| {
+                            paint_accent_card(body_ui, palette.info, &palette, |ui| {
                                 let row_w = ui.available_width();
                                 ui.allocate_ui_with_layout(
                                     Vec2::new(row_w, 20.0),
@@ -3985,7 +4026,7 @@ impl eframe::App for WdUnlockerApp {
                             });
                             body_ui.add_space(14.0);
                             let full_w = body_ui.available_width();
-                            if secondary_button(&mut body_ui, "Refresh", !self.busy, full_w, &palette)
+                            if secondary_button(body_ui, "Refresh", !self.busy, full_w, &palette)
                                 .clicked()
                             {
                                 trigger_refresh = true;
@@ -3993,7 +4034,7 @@ impl eframe::App for WdUnlockerApp {
                         }
                     }
                     None => {
-                        paint_accent_card(&mut body_ui, palette.wd_blue, &palette, |ui| {
+                        paint_accent_card(body_ui, palette.wd_blue, &palette, |ui| {
                             ui.label(
                                 RichText::new("Quick Start")
                                     .font(bold_font(12.5))
@@ -4039,7 +4080,7 @@ impl eframe::App for WdUnlockerApp {
                         body_ui.add_space(14.0);
                         let full_w = body_ui.available_width();
                         if primary_wd_button(
-                            &mut body_ui,
+                            body_ui,
                             "Scan for WD Drives",
                             Some(ButtonIcon::Scan),
                             !self.busy,
@@ -4057,19 +4098,21 @@ impl eframe::App for WdUnlockerApp {
                 body_ui.add_space(10.0);
                 if self.busy {
                     let row_w = body_ui.available_width();
-                    body_ui.allocate_ui_with_layout(
-                        Vec2::new(row_w, 20.0),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            ui.spinner();
-                            ui.label(
-                                RichText::new(&self.busy_label)
-                                    .font(regular_font(12.2))
-                                    .color(palette.info),
+                    body_ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.spinner();
+                        ui.vertical(|ui| {
+                            ui.set_max_width((row_w - 24.0).max(120.0));
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&self.busy_label)
+                                        .font(regular_font(12.2))
+                                        .color(palette.info),
+                                )
+                                .wrap(),
                             );
-                        },
-                    );
+                        });
+                    });
                 } else if let Some((tone, ref text)) = self.status_banner {
                     let (icon, color) = match tone {
                         StatusTone::Success => (StatusIcon::Check, palette.success),
@@ -4077,16 +4120,26 @@ impl eframe::App for WdUnlockerApp {
                         StatusTone::Info => (StatusIcon::Info, palette.info),
                     };
                     let row_w = body_ui.available_width();
-                    body_ui.allocate_ui_with_layout(
-                        Vec2::new(row_w, 20.0),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
+                    let icon_gap = 6.0;
+                    let icon_size = 15.0;
+                    body_ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = icon_gap;
+                        ui.vertical(|ui| {
+                            ui.add_space(1.0);
                             paint_status_icon(ui, icon, color);
-                            ui.label(RichText::new(text).font(bold_font(12.2)).color(color));
-                        },
-                    );
+                        });
+                        ui.vertical(|ui| {
+                            ui.set_max_width((row_w - icon_size - icon_gap).max(120.0));
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(text).font(bold_font(12.2)).color(color),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    });
                 }
+                });
 
                 // === 3. Subtle Footer Bar ===
                 let footer_rect = Rect::from_min_max(
@@ -4217,7 +4270,7 @@ pub fn run_gui(opts: GuiOptions) -> Result<(), eframe::Error> {
         viewport: egui::ViewportBuilder::default()
             .with_title("WD Security — Disk Unlocker")
             .with_app_id("wd-unlocker")
-            .with_inner_size([520.0, 540.0])
+            .with_inner_size([520.0, 580.0])
             .with_resizable(false)
             .with_decorations(false)
             .with_transparent(true)

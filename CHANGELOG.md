@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Hardened `install.sh` and `uninstall.sh` for clean `shellcheck` compliance.
 
 ### Fixed
+- **GUI status banner wrapping:** wrapped long transient status and busy messages within the available window width (with vertical scroll clipping above the footer bar and an updated `520x580` layout) so warnings and verbose SCSI/helper errors remain fully readable without horizontal clipping or footer overlap, and added `--preview unlocked-warning`.
 - **Aligned CLI and helper stdin size limits:** shared `MAX_PASSWORD_BYTES` (4 KiB) and `MAX_HELPER_STDIN_BYTES` (64 KiB) constants in `wd-core::ipc` so valid CLI passwords (including worst-case JSON escaping and two-password rotation requests) are never rejected by `wd-unlocker-helper`, and fixed trailing `\n`/`\r\n` boundary handling on stdin readers.
 - **SCSI short-write detection:** `SgDevice::scsi_write` now verifies that the actual transferred byte count (`data.len()` minus `SG_IO` residual `resid`) matches the full payload length, returning an error on short writes instead of treating them as success.
 - **`install.sh` prebuilt release tarball support:** automatically installs bundled `wd-unlocker` and `wd-unlocker-helper` binaries from extracted release tarballs without requiring `cargo`, while continuing to build from source in git checkouts (with optional `--prebuilt` and `--from-source` overrides).
