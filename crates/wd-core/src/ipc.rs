@@ -13,6 +13,13 @@ use crate::protocol::{
 };
 use crate::sg::SgDevice;
 
+/// Maximum accepted byte length for a single password input (4 KiB).
+pub const MAX_PASSWORD_BYTES: usize = 4 * 1024;
+/// Maximum JSON request size accepted on `wd-unlocker-helper` stdin (64 KiB).
+/// Sized to accommodate two `MAX_PASSWORD_BYTES` passwords plus a maximum-length
+/// hint even under worst-case 6x JSON `\u00XX` escaping and envelope framing.
+pub const MAX_HELPER_STDIN_BYTES: usize = 64 * 1024;
+
 const HELPER_TIMEOUT: Duration = Duration::from_secs(25);
 const MAX_HELPER_OUTPUT_BYTES: u64 = 64 * 1024;
 
@@ -233,6 +240,12 @@ pub fn call_helper(request: &HelperRequest) -> Result<HelperResponse, HelperErro
         kind: ErrorKind::HelperFailed,
         message: format!("failed to serialize helper request: {e}"),
     })?);
+    if payload.len() > MAX_HELPER_STDIN_BYTES {
+        return Err(HelperError {
+            kind: ErrorKind::InvalidInput,
+            message: "request exceeds maximum allowed size".to_string(),
+        });
+    }
 
     let mut child = Command::new(&helper_path)
         .stdin(Stdio::piped())
@@ -665,6 +678,47 @@ mod tests {
             let rjson = serde_json::to_string(&resp).unwrap();
             let rback: HelperResponse = serde_json::from_str(&rjson).unwrap();
             assert_eq!(rback, resp);
+        }
+    }
+
+    #[test]
+    fn worst_case_escaped_requests_fit_within_helper_stdin_limit() {
+        use crate::protocol::MAX_HINT_UTF16_UNITS;
+
+        // Control byte 0x01 expands 6x ("\u0001") in JSON — worst possible serde_json expansion.
+        let worst_pw = "\x01".repeat(MAX_PASSWORD_BYTES);
+        let worst_hint = "\x01".repeat(MAX_HINT_UTF16_UNITS);
+        let sg = "/dev/sg4294967295".to_string();
+
+        let requests = [
+            HelperRequest::Unlock {
+                sg_device: sg.clone(),
+                password: Zeroizing::new(worst_pw.clone()),
+            },
+            HelperRequest::SetPassword {
+                sg_device: sg.clone(),
+                new_password: Zeroizing::new(worst_pw.clone()),
+                hint: Some(worst_hint.clone()),
+            },
+            HelperRequest::ChangePassword {
+                sg_device: sg.clone(),
+                current_password: Zeroizing::new(worst_pw.clone()),
+                new_password: Zeroizing::new(worst_pw.clone()),
+                hint_update: HintUpdate::Set(worst_hint),
+            },
+            HelperRequest::DisablePassword {
+                sg_device: sg,
+                current_password: Zeroizing::new(worst_pw),
+            },
+        ];
+
+        for req in &requests {
+            let encoded = serde_json::to_string(req).unwrap();
+            assert!(
+                encoded.len() <= MAX_HELPER_STDIN_BYTES,
+                "serialized request ({} bytes) exceeded MAX_HELPER_STDIN_BYTES ({MAX_HELPER_STDIN_BYTES})",
+                encoded.len()
+            );
         }
     }
 }

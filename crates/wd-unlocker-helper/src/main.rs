@@ -1,12 +1,12 @@
 use std::io::{self, Read};
 use std::process::ExitCode;
 
-use wd_core::ipc::{ErrorKind, HelperError, HelperRequest, HelperResponse, ProbeResult};
+use wd_core::ipc::{
+    ErrorKind, HelperError, HelperRequest, HelperResponse, ProbeResult, MAX_HELPER_STDIN_BYTES,
+};
 use wd_core::protocol;
 use wd_core::sg::SgDevice;
 use zeroize::{Zeroize, Zeroizing};
-
-const MAX_STDIN_BYTES: usize = 16 * 1024;
 
 fn handle_request(req: HelperRequest) -> HelperResponse {
     match req {
@@ -74,19 +74,17 @@ fn handle_request(req: HelperRequest) -> HelperResponse {
     }
 }
 
-fn read_request_from_stdin() -> Result<HelperRequest, HelperError> {
+fn read_request_from_reader<R: Read>(reader: &mut R) -> Result<HelperRequest, HelperError> {
     let mut raw = Zeroizing::new(Vec::new());
-    let stdin = io::stdin();
-    stdin
-        .lock()
-        .take((MAX_STDIN_BYTES + 1) as u64)
+    reader
+        .take((MAX_HELPER_STDIN_BYTES + 1) as u64)
         .read_to_end(&mut raw)
         .map_err(|e| HelperError {
             kind: ErrorKind::HelperFailed,
             message: format!("failed reading request from stdin: {e}"),
         })?;
 
-    if raw.len() > MAX_STDIN_BYTES {
+    if raw.len() > MAX_HELPER_STDIN_BYTES {
         return Err(HelperError {
             kind: ErrorKind::HelperFailed,
             message: "request exceeds maximum allowed size".to_string(),
@@ -108,6 +106,12 @@ fn read_request_from_stdin() -> Result<HelperRequest, HelperError> {
         kind: ErrorKind::HelperFailed,
         message: format!("invalid JSON request: {e}"),
     })
+}
+
+fn read_request_from_stdin() -> Result<HelperRequest, HelperError> {
+    let stdin = io::stdin();
+    let mut locked = stdin.lock();
+    read_request_from_reader(&mut locked)
 }
 
 fn main() -> ExitCode {
@@ -139,5 +143,64 @@ fn main() -> ExitCode {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+    use wd_core::ipc::MAX_PASSWORD_BYTES;
+    use wd_core::protocol::{HintUpdate, MAX_HINT_UTF16_UNITS};
+
+    #[test]
+    fn read_request_accepts_worst_case_change_password_within_limit() {
+        let worst_pw = "\x01".repeat(MAX_PASSWORD_BYTES);
+        let worst_hint = "\x01".repeat(MAX_HINT_UTF16_UNITS);
+        let req = HelperRequest::ChangePassword {
+            sg_device: "/dev/sg0".to_string(),
+            current_password: Zeroizing::new(worst_pw.clone()),
+            new_password: Zeroizing::new(worst_pw.clone()),
+            hint_update: HintUpdate::Set(worst_hint.clone()),
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        assert!(json.len() <= MAX_HELPER_STDIN_BYTES);
+
+        let mut cursor = Cursor::new(json.as_bytes());
+        let parsed = read_request_from_reader(&mut cursor).unwrap();
+        match parsed {
+            HelperRequest::ChangePassword {
+                sg_device,
+                current_password,
+                new_password,
+                hint_update,
+            } => {
+                assert_eq!(sg_device, "/dev/sg0");
+                assert_eq!(current_password.as_str(), worst_pw);
+                assert_eq!(new_password.as_str(), worst_pw);
+                assert_eq!(hint_update, HintUpdate::Set(worst_hint));
+            }
+            _ => panic!("expected ChangePassword"),
+        }
+    }
+
+    #[test]
+    fn read_request_rejects_oversized_invalid_utf8_and_malformed_json() {
+        let oversized = vec![b' '; MAX_HELPER_STDIN_BYTES + 1];
+        let mut cur_over = Cursor::new(oversized.as_slice());
+        let err = read_request_from_reader(&mut cur_over).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::HelperFailed);
+        assert!(err.message.contains("exceeds maximum allowed size"));
+
+        let bad_utf8 = [0xFFu8, 0xFE, 0xFD];
+        let mut cur_utf8 = Cursor::new(bad_utf8.as_slice());
+        let err_utf8 = read_request_from_reader(&mut cur_utf8).unwrap_err();
+        assert_eq!(err_utf8.kind, ErrorKind::HelperFailed);
+        assert!(err_utf8.message.contains("UTF-8"));
+
+        let mut cur_json = Cursor::new(b"{not valid json".as_slice());
+        let err_json = read_request_from_reader(&mut cur_json).unwrap_err();
+        assert_eq!(err_json.kind, ErrorKind::HelperFailed);
+        assert!(err_json.message.contains("invalid JSON"));
     }
 }
