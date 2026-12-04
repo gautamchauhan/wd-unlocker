@@ -4098,11 +4098,13 @@ impl eframe::App for WdUnlockerApp {
                 body_ui.add_space(10.0);
                 if self.busy {
                     let row_w = body_ui.available_width();
+                    let spinner_gap = 8.0;
+                    let spinner_size = body_ui.spacing().interact_size.y;
                     body_ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.spacing_mut().item_spacing.x = spinner_gap;
                         ui.spinner();
                         ui.vertical(|ui| {
-                            ui.set_max_width((row_w - 24.0).max(120.0));
+                            ui.set_max_width((row_w - spinner_size - spinner_gap).max(120.0));
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(&self.busy_label)
