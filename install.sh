@@ -1,10 +1,57 @@
 #!/usr/bin/env bash
 
 # WD Unlocker Installation Script
-# Builds the pure-Rust binaries and performs the one-time system setup
-# required for passwordless, non-root disk unlocking at runtime.
+# Builds the pure-Rust binaries from source (or installs prebuilt binaries from
+# a release tarball) and performs the one-time system setup required for
+# passwordless, non-root disk unlocking at runtime.
 
 set -euo pipefail
+
+usage() {
+    cat << 'EOF'
+Usage: ./install.sh [--prebuilt | --from-source]
+
+Install wd-unlocker, wd-unlocker-helper (with cap_sys_rawio+ep), udev rules,
+application icons, and the desktop entry.
+
+Options:
+  --prebuilt      Install prebuilt ./wd-unlocker and ./wd-unlocker-helper
+                  binaries from this directory without running cargo
+  --from-source   Build release binaries from source with cargo
+  -h, --help      Show this help message and exit
+
+By default, ./install.sh builds from source when Cargo.toml is present and
+uses prebuilt binaries when run from an extracted release tarball.
+EOF
+}
+
+INSTALL_MODE="auto"
+for arg in "$@"; do
+    case "$arg" in
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        --prebuilt)
+            if [ "$INSTALL_MODE" = "source" ]; then
+                echo "Error: --prebuilt and --from-source cannot be used together." >&2
+                exit 2
+            fi
+            INSTALL_MODE="prebuilt"
+            ;;
+        --from-source)
+            if [ "$INSTALL_MODE" = "prebuilt" ]; then
+                echo "Error: --prebuilt and --from-source cannot be used together." >&2
+                exit 2
+            fi
+            INSTALL_MODE="source"
+            ;;
+        *)
+            echo "Error: Unknown option '$arg'. Run './install.sh --help' for usage." >&2
+            exit 2
+            ;;
+    esac
+done
 
 echo "======================================"
 echo "WD Unlocker Installation Script"
@@ -13,7 +60,7 @@ echo ""
 
 if [ "${EUID}" -eq 0 ]; then
     echo "Error: Please run ./install.sh as your normal user (not with sudo)."
-    echo "The script builds with cargo as your user and invokes sudo only for the"
+    echo "The script prepares/builds binaries as your user and invokes sudo only for the"
     echo "one-time system setup (binaries, udev rule, and helper capability)."
     exit 1
 fi
@@ -21,6 +68,7 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 ICON_SRC_ROOT="$SCRIPT_DIR/assets/icons/hicolor"
 ICON_SIZES=(16x16 24x24 32x32 48x48 64x64 128x128 256x256 512x512)
+UDEV_RULE_SRC="$SCRIPT_DIR/udev/70-wd-unlocker.rules"
 
 if [ ! -d "$ICON_SRC_ROOT" ]; then
     echo "Error: Icon assets directory not found at '$ICON_SRC_ROOT'."
@@ -35,11 +83,45 @@ for size in "${ICON_SIZES[@]}"; do
     fi
 done
 
-if ! command -v cargo >/dev/null 2>&1; then
-    echo "Error: 'cargo' (Rust toolchain) was not found in PATH."
-    echo "Install Rust via https://rustup.rs/ or your distribution's package manager:"
-    echo "  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"
+if [ ! -f "$UDEV_RULE_SRC" ]; then
+    echo "Error: Expected udev rule file missing: '$UDEV_RULE_SRC'."
     exit 1
+fi
+
+if [ "$INSTALL_MODE" = "auto" ]; then
+    if [ -f "$SCRIPT_DIR/Cargo.toml" ]; then
+        INSTALL_MODE="source"
+    else
+        INSTALL_MODE="prebuilt"
+    fi
+fi
+
+if [ "$INSTALL_MODE" = "source" ]; then
+    if [ ! -f "$SCRIPT_DIR/Cargo.toml" ]; then
+        echo "Error: '--from-source' requested, but '$SCRIPT_DIR/Cargo.toml' was not found."
+        exit 1
+    fi
+    if ! command -v cargo >/dev/null 2>&1; then
+        echo "Error: 'cargo' (Rust toolchain) was not found in PATH."
+        echo "Install Rust via https://rustup.rs/ or your distribution's package manager:"
+        echo "  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"
+        exit 1
+    fi
+    BIN_MAIN="$SCRIPT_DIR/target/release/wd-unlocker"
+    BIN_HELPER="$SCRIPT_DIR/target/release/wd-unlocker-helper"
+else
+    BIN_MAIN="$SCRIPT_DIR/wd-unlocker"
+    BIN_HELPER="$SCRIPT_DIR/wd-unlocker-helper"
+    if [ ! -f "$BIN_MAIN" ] || [ ! -s "$BIN_MAIN" ]; then
+        echo "Error: Prebuilt binary not found or empty: '$BIN_MAIN'."
+        echo "Extract a complete release tarball or run ./install.sh from a source checkout."
+        exit 1
+    fi
+    if [ ! -f "$BIN_HELPER" ] || [ ! -s "$BIN_HELPER" ]; then
+        echo "Error: Prebuilt binary not found or empty: '$BIN_HELPER'."
+        echo "Extract a complete release tarball or run ./install.sh from a source checkout."
+        exit 1
+    fi
 fi
 
 find_setcap() {
@@ -54,8 +136,12 @@ find_setcap() {
     fi
 }
 
-echo "[1/4] Building wd-unlocker and wd-unlocker-helper (release)..."
-(cd "$SCRIPT_DIR" && cargo build --release --workspace)
+if [ "$INSTALL_MODE" = "source" ]; then
+    echo "[1/4] Building wd-unlocker and wd-unlocker-helper (release)..."
+    (cd "$SCRIPT_DIR" && cargo build --release --workspace)
+else
+    echo "[1/4] Using prebuilt wd-unlocker and wd-unlocker-helper binaries..."
+fi
 
 SETCAP_BIN=""
 if ! SETCAP_BIN="$(find_setcap)"; then
@@ -74,16 +160,16 @@ echo ""
 echo "[2/4] Installing binaries and granting CAP_SYS_RAWIO to wd-unlocker-helper..."
 echo "      (sudo is required once here; unlocking disks afterwards needs no root access)"
 sudo install -D -m 0755 -o root -g root \
-    "$SCRIPT_DIR/target/release/wd-unlocker" \
+    "$BIN_MAIN" \
     /usr/local/bin/wd-unlocker
 sudo install -D -m 0755 -o root -g root \
-    "$SCRIPT_DIR/target/release/wd-unlocker-helper" \
+    "$BIN_HELPER" \
     /usr/local/libexec/wd-unlocker-helper
 sudo "$SETCAP_BIN" cap_sys_rawio+ep /usr/local/libexec/wd-unlocker-helper
 
 echo "[3/4] Installing udev rule for non-root WD /dev/sg* access..."
 sudo install -D -m 0644 -o root -g root \
-    "$SCRIPT_DIR/udev/70-wd-unlocker.rules" \
+    "$UDEV_RULE_SRC" \
     /etc/udev/rules.d/70-wd-unlocker.rules
 sudo udevadm control --reload-rules
 sudo udevadm trigger --subsystem-match=scsi_generic

@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Hardened `install.sh` and `uninstall.sh` for clean `shellcheck` compliance.
 
 ### Fixed
+- **`install.sh` prebuilt release tarball support:** automatically installs bundled `wd-unlocker` and `wd-unlocker-helper` binaries from extracted release tarballs without requiring `cargo`, while continuing to build from source in git checkouts (with optional `--prebuilt` and `--from-source` overrides).
 - **Linux system light/dark theme detection:** queried the XDG Desktop Portal (`org.freedesktop.portal.Settings`) over session D-Bus with `GTK_THEME`, GTK `settings.ini`, and KDE `kdeglobals` fallbacks plus live `SettingChanged` updates, fixing the GUI always opening in dark mode on Ubuntu/Linux light desktops (`winit 0.30` returns `None` for `system_theme()` on Linux).
 
 ## [0.3.0] - 2026-12-03

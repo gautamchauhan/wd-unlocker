@@ -31,20 +31,30 @@ A pure-Rust GUI and CLI application for unlocking hardware-encrypted Western Dig
 ## Prerequisites
 
 - Linux with the kernel `sg` (SCSI generic) driver (built-in on Ubuntu/Debian/Fedora/Arch)
-- Rust toolchain (`cargo` / `rustc` ≥ 1.81) to build from source
+- Rust toolchain (`cargo` / `rustc` ≥ 1.81) only when building from source (not required for prebuilt GitHub Release tarballs)
 - `setcap` (`libcap2-bin` on Debian/Ubuntu) and `sudo` **once** during `./install.sh`
 
 ## Installation
 
-Run the installation script as your **normal user** (do not prefix with `sudo` — the script builds with `cargo` unprivileged and prompts for `sudo` only for the one-time system setup):
+You can install either from a prebuilt [GitHub Release](https://github.com/gautamchauhan/wd-unlocker/releases) tarball (no Rust toolchain required) or from a source checkout.
+
+Run the installation script as your **normal user** (do not prefix with `sudo` — the script prepares/builds binaries unprivileged and prompts for `sudo` only for the one-time system setup):
 
 ```bash
+# From an extracted release tarball (uses prebuilt binaries automatically):
+tar -xzf wd-unlocker-v*-x86_64-unknown-linux-gnu.tar.gz
+cd wd-unlocker-v*-x86_64-unknown-linux-gnu
+./install.sh
+
+# Or from a git source checkout (builds release binaries automatically):
 chmod +x install.sh
 ./install.sh
 ```
 
+`./install.sh` automatically builds from source when `Cargo.toml` is present and installs the bundled prebuilt binaries in release tarballs (you can also pass `--prebuilt` or `--from-source` explicitly).
+
 What `./install.sh` does:
-1. Builds release binaries `wd-unlocker` and `wd-unlocker-helper` via `cargo build --release --workspace`
+1. Uses bundled prebuilt binaries (release tarball) or builds `wd-unlocker` and `wd-unlocker-helper` via `cargo build --release --workspace` (source checkout)
 2. Installs `/usr/local/bin/wd-unlocker` (fully unprivileged GUI + CLI)
 3. Installs `/usr/local/libexec/wd-unlocker-helper` and grants it **`cap_sys_rawio+ep`** only (not setuid root)
 4. Installs `/etc/udev/rules.d/70-wd-unlocker.rules` granting your active desktop user `uaccess` ACL access to WD USB `/dev/sg*` nodes and reloads udev
