@@ -9,12 +9,12 @@ use serde::Serialize;
 use wd_core::detect::{detect_wd_drives, DetectedDrive};
 use wd_core::format_size;
 use wd_core::ipc::{
-    change_drive_password, probe_drive, set_drive_password, unlock_drive, ErrorKind, HelperError,
-    ProbeResult,
+    change_drive_password, disable_drive_password, probe_drive, set_drive_password, unlock_drive,
+    ErrorKind, HelperError, ProbeResult,
 };
 use wd_core::protocol::{
-    normalize_and_validate_hint, ChangePasswordOutcome, HintUpdate, SecurityStatus,
-    SetPasswordOutcome, UnlockOutcome,
+    normalize_and_validate_hint, ChangePasswordOutcome, DisablePasswordOutcome, HintUpdate,
+    SecurityStatus, SetPasswordOutcome, UnlockOutcome,
 };
 use wd_core::sg::validate_sg_path;
 use zeroize::{Zeroize, Zeroizing};
@@ -81,6 +81,7 @@ pub fn run_cli(args: &[String]) -> ExitCode {
         "unlock" => cmd_unlock(&args[1..]),
         "set-password" => cmd_set_password(&args[1..]),
         "change-password" => cmd_change_password(&args[1..]),
+        "disable-password" => cmd_disable_password(&args[1..]),
         "rescan" => cmd_rescan(&args[1..]),
         _ => ExitCode::from(2),
     }
@@ -469,7 +470,7 @@ fn cmd_set_password(args: &[String]) -> ExitCode {
                 }
                 SecurityStatus::Unlocked => {
                     eprintln!(
-                        "Error: Drive {} already has a password lock configured. Use 'wd-unlocker change-password' instead.",
+                        "Error: Drive {} already has a password lock configured. Use 'wd-unlocker change-password' or 'wd-unlocker disable-password' instead.",
                         target.sg_device
                     );
                     return ExitCode::FAILURE;
@@ -783,6 +784,139 @@ fn cmd_change_password(args: &[String]) -> ExitCode {
             if let Some(warn) = hint_warning {
                 eprintln!("Warning: {warn}");
             }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            print_helper_error(&err);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn cmd_disable_password(args: &[String]) -> ExitCode {
+    let mut device_arg: Option<String> = None;
+    let mut password_stdin = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-d" | "--device" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("--device requires a path argument (e.g. /dev/sda or /dev/sg0)");
+                    return ExitCode::from(2);
+                }
+                device_arg = Some(args[i].clone());
+            }
+            "--password-stdin" => password_stdin = true,
+            "-h" | "--help" => {
+                println!(
+                    "Usage: wd-unlocker disable-password [-d|--device <PATH>] [--password-stdin]"
+                );
+                return ExitCode::SUCCESS;
+            }
+            other => {
+                eprintln!("Unknown option for 'disable-password': {other}");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+
+    let target = match resolve_target(device_arg.as_deref(), false) {
+        Ok(t) => t,
+        Err(msg) => {
+            eprintln!("Error: {msg}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if !password_stdin {
+        match probe_drive(&target.sg_device) {
+            Ok(probe) => match probe.status {
+                SecurityStatus::NoLock => {
+                    println!("Device {} has no password lock enabled.", target.sg_device);
+                    return ExitCode::SUCCESS;
+                }
+                SecurityStatus::Unlocked => {
+                    if probe.cipher.password_block_len().is_none() {
+                        eprintln!("Error: Unsupported cipher: {}", probe.cipher);
+                        return ExitCode::FAILURE;
+                    }
+                    if let Some(hint) = probe.hint {
+                        println!("Current password hint: {hint}");
+                    }
+                }
+                SecurityStatus::Locked => {
+                    eprintln!(
+                        "Error: Drive {} is currently locked. Unlock it first with 'wd-unlocker unlock', then run 'wd-unlocker disable-password'.",
+                        target.sg_device
+                    );
+                    return ExitCode::FAILURE;
+                }
+                SecurityStatus::LockedUnlockBlocked => {
+                    eprintln!(
+                        "Error: Too many failed attempts; unlock is blocked until the drive is unplugged and reconnected."
+                    );
+                    return ExitCode::FAILURE;
+                }
+                other => {
+                    eprintln!("Error: Unexpected drive security status: {other}");
+                    return ExitCode::FAILURE;
+                }
+            },
+            Err(err)
+                if matches!(
+                    err.kind,
+                    ErrorKind::PermissionDeniedOpen
+                        | ErrorKind::PermissionDeniedRawIo
+                        | ErrorKind::HelperNotFound
+                        | ErrorKind::DeviceNotFound
+                        | ErrorKind::InvalidDevice
+                ) =>
+            {
+                print_helper_error(&err);
+                return ExitCode::FAILURE;
+            }
+            Err(_) => {}
+        }
+    }
+
+    let current_password = if password_stdin {
+        match read_password_from_stdin() {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("Error reading password from stdin: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        match prompt_password_hidden("Enter current WD disk password to disable lock: ") {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("Error reading password: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    };
+
+    if current_password.is_empty() {
+        eprintln!("Error: Current password cannot be empty.");
+        return ExitCode::FAILURE;
+    }
+
+    match disable_drive_password(&target.sg_device, current_password) {
+        Ok(DisablePasswordOutcome::Disabled { hint_warning }) => {
+            println!(
+                "Hardware password lock disabled. The drive will no longer require a password when connected."
+            );
+            if let Some(warn) = hint_warning {
+                eprintln!("Warning: {warn}");
+            }
+            ExitCode::SUCCESS
+        }
+        Ok(DisablePasswordOutcome::AlreadyDisabled) => {
+            println!("Device has no password lock enabled.");
             ExitCode::SUCCESS
         }
         Err(err) => {

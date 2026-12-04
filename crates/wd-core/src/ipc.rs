@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::protocol::{
-    ChangePasswordOutcome, CipherId, HintUpdate, ProtocolError, SecurityStatus, SetPasswordOutcome,
-    UnlockOutcome,
+    ChangePasswordOutcome, CipherId, DisablePasswordOutcome, HintUpdate, ProtocolError,
+    SecurityStatus, SetPasswordOutcome, UnlockOutcome,
 };
 use crate::sg::SgDevice;
 
@@ -60,6 +60,11 @@ pub enum HelperRequest {
         new_password: Zeroizing<String>,
         hint_update: HintUpdate,
     },
+    DisablePassword {
+        sg_device: String,
+        #[serde(with = "serde_zeroizing_string")]
+        current_password: Zeroizing<String>,
+    },
 }
 
 impl fmt::Debug for HelperRequest {
@@ -99,6 +104,11 @@ impl fmt::Debug for HelperRequest {
                     .field("hint_mode", &hint_mode)
                     .finish()
             }
+            Self::DisablePassword { sg_device, .. } => f
+                .debug_struct("DisablePassword")
+                .field("sg_device", sg_device)
+                .field("current_password", &"<redacted>")
+                .finish(),
         }
     }
 }
@@ -175,6 +185,7 @@ pub enum HelperResponse {
     Unlock { outcome: UnlockOutcome },
     SetPassword { outcome: SetPasswordOutcome },
     ChangePassword { outcome: ChangePasswordOutcome },
+    DisablePassword { outcome: DisablePasswordOutcome },
     Error(HelperError),
 }
 
@@ -427,6 +438,30 @@ pub fn change_drive_password(
     }
 }
 
+pub fn disable_drive_password(
+    sg_device: &str,
+    current_password: Zeroizing<String>,
+) -> Result<DisablePasswordOutcome, HelperError> {
+    if running_as_root() {
+        let mut dev = SgDevice::open_wd_sg(sg_device)?;
+        let outcome = crate::protocol::disable_password(&mut dev, &current_password)?;
+        return Ok(outcome);
+    }
+
+    let req = HelperRequest::DisablePassword {
+        sg_device: sg_device.to_string(),
+        current_password,
+    };
+    match call_helper(&req)? {
+        HelperResponse::DisablePassword { outcome } => Ok(outcome),
+        HelperResponse::Error(err) => Err(err),
+        _ => Err(HelperError {
+            kind: ErrorKind::HelperFailed,
+            message: "unexpected response to disable_password request".to_string(),
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -463,6 +498,14 @@ mod tests {
         assert!(!chg_dbg.contains("private-hint-text"));
         assert!(chg_dbg.contains("<redacted>"));
         assert!(chg_dbg.contains("set"));
+
+        let dis_req = HelperRequest::DisablePassword {
+            sg_device: "/dev/sg0".to_string(),
+            current_password: Zeroizing::new("remove-lock-secret".to_string()),
+        };
+        let dis_dbg = format!("{dis_req:?}");
+        assert!(!dis_dbg.contains("remove-lock-secret"));
+        assert!(dis_dbg.contains("<redacted>"));
     }
 
     #[test]
@@ -593,5 +636,35 @@ mod tests {
         let crjson = serde_json::to_string(&chg_resp).unwrap();
         let crback: HelperResponse = serde_json::from_str(&crjson).unwrap();
         assert_eq!(crback, chg_resp);
+
+        let dis_req = HelperRequest::DisablePassword {
+            sg_device: "/dev/sg4".to_string(),
+            current_password: Zeroizing::new("cur!\"\\🔑".to_string()),
+        };
+        let djson = serde_json::to_string(&dis_req).unwrap();
+        let dparsed: HelperRequest = serde_json::from_str(&djson).unwrap();
+        match dparsed {
+            HelperRequest::DisablePassword {
+                sg_device,
+                current_password,
+            } => {
+                assert_eq!(sg_device, "/dev/sg4");
+                assert_eq!(current_password.as_str(), "cur!\"\\🔑");
+            }
+            _ => panic!("expected DisablePassword"),
+        }
+
+        for outcome in [
+            DisablePasswordOutcome::Disabled { hint_warning: None },
+            DisablePasswordOutcome::Disabled {
+                hint_warning: Some("hint clear failed".to_string()),
+            },
+            DisablePasswordOutcome::AlreadyDisabled,
+        ] {
+            let resp = HelperResponse::DisablePassword { outcome };
+            let rjson = serde_json::to_string(&resp).unwrap();
+            let rback: HelperResponse = serde_json::from_str(&rjson).unwrap();
+            assert_eq!(rback, resp);
+        }
     }
 }
