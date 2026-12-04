@@ -16,6 +16,7 @@ use wd_core::protocol::{CipherId, SecurityStatus, UnlockOutcome};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::single_instance::{self, InstanceAcquire, SingleInstanceGuard};
+use crate::theme;
 use crate::udisks::{self, VolumeInfo};
 use crate::VERSION;
 
@@ -263,6 +264,7 @@ impl WdPalette {
 
 enum WorkerMsg {
     Activate,
+    SystemThemeChanged(bool),
     Refreshed {
         gen: u64,
         drives: Vec<DriveEntry>,
@@ -300,6 +302,7 @@ struct WdUnlockerApp {
     _instance_guard: Option<SingleInstanceGuard>,
     preview_mode: Option<PreviewMode>,
     theme_override: Option<ThemeOverride>,
+    system_dark_mode: bool,
     screenshot_target: Option<PathBuf>,
     screenshot_requested: bool,
     settled_frames: u32,
@@ -470,12 +473,16 @@ impl WdUnlockerApp {
     ) -> Self {
         setup_fonts(&cc.egui_ctx);
 
-        if let Some(theme) = opts.theme {
-            match theme {
-                ThemeOverride::Dark => cc.egui_ctx.set_theme(egui::Theme::Dark),
-                ThemeOverride::Light => cc.egui_ctx.set_theme(egui::Theme::Light),
-            }
-        }
+        let system_dark_mode = match opts.theme {
+            Some(ThemeOverride::Dark) => true,
+            Some(ThemeOverride::Light) => false,
+            None => theme::detect_system_dark_mode(),
+        };
+        cc.egui_ctx.set_theme(if system_dark_mode {
+            egui::Theme::Dark
+        } else {
+            egui::Theme::Light
+        });
 
         let (tx, rx) = mpsc::channel();
         if let Some(ref mut g) = guard {
@@ -484,6 +491,14 @@ impl WdUnlockerApp {
             g.spawn_listener(move || {
                 let _ = tx_act.send(WorkerMsg::Activate);
                 ctx_act.request_repaint();
+            });
+        }
+        if opts.theme.is_none() && opts.screenshot_path.is_none() && opts.preview.is_none() {
+            let tx_theme = tx.clone();
+            let ctx_theme = cc.egui_ctx.clone();
+            theme::spawn_theme_watcher(move |dark| {
+                let _ = tx_theme.send(WorkerMsg::SystemThemeChanged(dark));
+                ctx_theme.request_repaint();
             });
         }
 
@@ -520,6 +535,7 @@ impl WdUnlockerApp {
             _instance_guard: guard,
             preview_mode: opts.preview,
             theme_override: opts.theme,
+            system_dark_mode,
             screenshot_target: opts.screenshot_path,
             screenshot_requested: false,
             settled_frames: 0,
@@ -743,6 +759,16 @@ impl WdUnlockerApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     if !self.busy {
                         self.start_refresh(ctx, false);
+                    }
+                }
+                WorkerMsg::SystemThemeChanged(dark) => {
+                    self.system_dark_mode = dark;
+                    if self.theme_override.is_none() {
+                        ctx.set_theme(if dark {
+                            egui::Theme::Dark
+                        } else {
+                            egui::Theme::Light
+                        });
                     }
                 }
                 WorkerMsg::Refreshed {
@@ -1648,7 +1674,7 @@ impl eframe::App for WdUnlockerApp {
         let dark_mode = match self.theme_override {
             Some(ThemeOverride::Dark) => true,
             Some(ThemeOverride::Light) => false,
-            None => ctx.style().visuals.dark_mode,
+            None => self.system_dark_mode,
         };
         let palette = WdPalette::for_mode(dark_mode);
 
