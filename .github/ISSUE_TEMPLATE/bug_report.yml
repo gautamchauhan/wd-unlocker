@@ -1,0 +1,84 @@
+name: Bug report
+description: Report a bug, hardware compatibility issue, or unlock failure in WD Unlocker
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please avoid posting real drive passwords, personal volume names, or full serial numbers.
+
+  - type: input
+    id: version
+    attributes:
+      label: WD Unlocker version
+      description: Output of `wd-unlocker --version` or commit SHA if built from source
+      placeholder: "0.3.0"
+    validations:
+      required: true
+
+  - type: input
+    id: distro
+    attributes:
+      label: Linux distribution and kernel
+      description: Output of `uname -r` and your distribution release
+      placeholder: "Ubuntu 24.04 LTS, kernel 6.8.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: desktop
+    attributes:
+      label: Desktop environment / display server
+      options:
+        - GNOME (Wayland)
+        - GNOME (X11)
+        - KDE Plasma (Wayland)
+        - KDE Plasma (X11)
+        - Other Wayland compositor (Sway, Hyprland, etc.)
+        - Other X11 desktop (XFCE, Cinnamon, i3, etc.)
+        - Headless / CLI only
+    validations:
+      required: true
+
+  - type: input
+    id: drive_model
+    attributes:
+      label: Western Digital drive model
+      description: Model name shown by `wd-unlocker list` or `lsblk` (do not include serial numbers)
+      placeholder: "My Passport 25E2 (2 TB)"
+    validations:
+      required: true
+
+  - type: textarea
+    id: what_happened
+    attributes:
+      label: What happened vs. what you expected
+      description: Describe the actual behavior and what you expected to happen.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Clear steps to reproduce the issue.
+      placeholder: |
+        1. Plug in WD My Passport drive
+        2. Run `wd-unlocker`
+        3. Enter password and click Unlock Drive
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics (optional)
+      description: |
+        Sanitized output of any relevant commands (replace personal usernames/labels if needed):
+        `wd-unlocker list`
+        `lsblk -o NAME,VENDOR,MODEL,TRAN,SIZE`
+        `getfacl /dev/sg0`
+        `getcap /usr/local/libexec/wd-unlocker-helper`
+      render: shell
+    validations:
+      required: false

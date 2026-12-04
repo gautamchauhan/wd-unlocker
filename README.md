@@ -1,10 +1,20 @@
 # WD Unlocker for Linux
 
-![License](https://img.shields.io/badge/license-MIT-blue.svg)
+[![CI](https://github.com/gautamchauhan/wd-unlocker/actions/workflows/ci.yml/badge.svg)](https://github.com/gautamchauhan/wd-unlocker/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/gautamchauhan/wd-unlocker?display_name=tag)](https://github.com/gautamchauhan/wd-unlocker/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Platform](https://img.shields.io/badge/platform-Linux-lightgrey.svg)
 ![Rust](https://img.shields.io/badge/rust-pure%20rust-orange.svg)
 
 A pure-Rust GUI and CLI application for unlocking hardware-encrypted Western Digital external hard disks (My Passport & My Book) on Linux — **with no root access or sudo prompt required at unlock time** and **no Python, GTK, `pipx`, `wdpass`, `lsscsi`, or `sg3-utils` dependencies**.
+
+> **Unofficial community project:** WD Unlocker for Linux is an independent open-source project and is not affiliated with, endorsed by, or sponsored by Western Digital Corporation. "Western Digital", "WD", "My Passport", and "My Book" are trademarks of Western Digital Corporation.
+
+## Screenshots
+
+| Locked (Dark) | Unlocked (Dark) | Locked (Light) |
+| :---: | :---: | :---: |
+| ![WD Unlocker locked drive in dark theme](docs/images/locked-dark.png) | ![WD Unlocker unlocked drive in dark theme](docs/images/unlocked-dark.png) | ![WD Unlocker locked drive in light theme](docs/images/locked-light.png) |
 
 ## Features
 
@@ -94,6 +104,11 @@ To avoid running the GUI as root (`uid=0`) or giving `CAP_SYS_RAWIO` to a large 
    - Passwords are sent over a private `stdin` pipe as JSON (zeroized on drop) — never via command-line arguments, environment variables, shell interpolation, or temporary files.
 3. **Partition re-enumeration via UDisks2:** Immediately after a successful unlock, the unprivileged `wd-unlocker` binary calls `org.freedesktop.UDisks2.Block.Rescan` over the system D-Bus (pure-Rust `zbus`). On Linux desktops, `org.freedesktop.udisks2.rescan` allows the active local user to trigger a kernel partition table re-read (`BLKRRPART`) without root or password prompts so the unlocked volume appears immediately in Files.
 
+### Security & Privacy
+
+- **100% offline:** `wd-unlocker` makes zero network connections and collects no telemetry.
+- **Vulnerability disclosure:** Please report security issues privately rather than opening a public issue — see [SECURITY.md](SECURITY.md).
+
 ## Workspace Layout
 
 ```text
@@ -133,6 +148,11 @@ This removes `/usr/local/bin/wd-unlocker`, `/usr/local/libexec/wd-unlocker-helpe
   ls -l /dev/sg*
   ```
 - If `/dev/sg*` does not exist, load the SCSI generic module: `sudo modprobe sg`.
+
+## Contributing & Releases
+
+- Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) and [CLAUDE.md](CLAUDE.md) for development setup, coding standards, and security invariants.
+- Maintainer release steps are documented in [RELEASING.md](RELEASING.md).
 
 ## License
 

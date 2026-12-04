@@ -35,8 +35,12 @@ done
 
 if [ "$NEEDS_SUDO" -eq 1 ]; then
     echo "Removing system binaries and udev rule (requires sudo)..."
-    [ -e "$BIN_PATH" ] && sudo rm -f "$BIN_PATH"
-    [ -e "$HELPER_PATH" ] && sudo rm -f "$HELPER_PATH"
+    if [ -e "$BIN_PATH" ]; then
+        sudo rm -f "$BIN_PATH"
+    fi
+    if [ -e "$HELPER_PATH" ]; then
+        sudo rm -f "$HELPER_PATH"
+    fi
     if [ -e "$UDEV_RULE" ]; then
         sudo rm -f "$UDEV_RULE"
         sudo udevadm control --reload-rules
