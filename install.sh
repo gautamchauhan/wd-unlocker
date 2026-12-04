@@ -74,16 +74,40 @@ sudo udevadm control --reload-rules
 sudo udevadm trigger --subsystem-match=scsi_generic
 sudo udevadm settle
 
-echo "[4/4] Creating desktop application entry..."
-DESKTOP_FILE="$HOME/.local/share/applications/wd-unlocker.desktop"
-mkdir -p "$HOME/.local/share/applications"
+echo "[4/4] Installing application icons and desktop entry..."
+DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
+ICON_SRC_ROOT="$SCRIPT_DIR/assets/icons/hicolor"
+ICON_DEST_ROOT="$DATA_HOME/icons/hicolor"
+ICON_SIZES=(16x16 24x24 32x32 48x48 64x64 128x128 256x256 512x512)
+
+if [ ! -d "$ICON_SRC_ROOT" ]; then
+    echo "Error: Icon assets directory not found at '$ICON_SRC_ROOT'."
+    exit 1
+fi
+
+for size in "${ICON_SIZES[@]}"; do
+    src_icon="$ICON_SRC_ROOT/$size/apps/wd-unlocker.png"
+    if [ ! -f "$src_icon" ]; then
+        echo "Error: Expected icon file missing: '$src_icon'."
+        exit 1
+    fi
+    install -D -m 0644 "$src_icon" "$ICON_DEST_ROOT/$size/apps/wd-unlocker.png"
+done
+
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -f -t "$ICON_DEST_ROOT" >/dev/null 2>&1 || true
+fi
+
+APPS_DIR="$DATA_HOME/applications"
+DESKTOP_FILE="$APPS_DIR/wd-unlocker.desktop"
+mkdir -p "$APPS_DIR"
 
 cat > "$DESKTOP_FILE" << 'EOF'
 [Desktop Entry]
 Name=WD Disk Unlocker
 Comment=Unlock Western Digital Hard Disks without root access
 Exec=/usr/local/bin/wd-unlocker
-Icon=drive-harddisk
+Icon=wd-unlocker
 Terminal=false
 Type=Application
 Categories=System;Utility;
@@ -91,6 +115,10 @@ Keywords=western;digital;unlock;disk;drive;passport;
 StartupWMClass=wd-unlocker
 SingleMainWindow=true
 EOF
+
+if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database "$APPS_DIR" >/dev/null 2>&1 || true
+fi
 
 echo ""
 echo "======================================"

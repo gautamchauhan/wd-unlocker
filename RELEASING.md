@@ -61,7 +61,7 @@ mkdir -p dist/wd-unlocker-vX.Y.Z-x86_64-unknown-linux-gnu
 cp target/release/wd-unlocker target/release/wd-unlocker-helper \
    install.sh uninstall.sh README.md LICENSE \
    dist/wd-unlocker-vX.Y.Z-x86_64-unknown-linux-gnu/
-cp -r udev dist/wd-unlocker-vX.Y.Z-x86_64-unknown-linux-gnu/
+cp -r udev assets dist/wd-unlocker-vX.Y.Z-x86_64-unknown-linux-gnu/
 tar -C dist -czf dist/wd-unlocker-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz \
     wd-unlocker-vX.Y.Z-x86_64-unknown-linux-gnu
 (cd dist && sha256sum wd-unlocker-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz > SHA256SUMS)
