@@ -19,7 +19,7 @@ A pure-Rust GUI and CLI application for unlocking hardware-encrypted Western Dig
 ## Features
 
 - **Pure-Rust GUI & CLI** (`eframe`/`egui` + native Linux `SG_IO` ioctl) — immune to OS Python upgrades
-- **Non-root disk unlock at runtime** — no `sudo` or `pkexec` password prompts when unlocking drives
+- **Non-root disk unlock & password setup at runtime** — no `sudo` or `pkexec` password prompts when unlocking drives or setting a hardware password lock on unprotected drives
 - **Accurate hardware status detection** — queries the drive's actual encryption state (`Locked`, `Unlocked`, `No lock`, `Locked — unlock blocked`) and cipher (`AES-256-XTS`, etc.) via SCSI
 - **Password hint display** — reads and displays the stored Handy Store Block 1 (HSB1) password hint when a drive is locked
 - **Multi-drive support** — detects all connected WD My Passport / My Book drives with a selector in the GUI and `--device` support in the CLI
@@ -86,6 +86,13 @@ wd-unlocker unlock --device /dev/sda
 # Unlock non-interactively (reads password from stdin)
 printf '%s\n' "$MY_PASSWORD" | wd-unlocker unlock --password-stdin
 
+# Set a hardware password lock on an unprotected drive (interactive confirmation + optional hint)
+wd-unlocker set-password
+wd-unlocker set-password --device /dev/sda --hint "My mountain trail"
+
+# Set a hardware password lock non-interactively (reads password from stdin)
+printf '%s\n' "$NEW_PASSWORD" | wd-unlocker set-password --password-stdin --hint "My mountain trail"
+
 # Rescan partition table of an already-unlocked drive via UDisks2 (no root needed)
 wd-unlocker rescan
 ```
@@ -100,7 +107,7 @@ To avoid running the GUI as root (`uid=0`) or giving `CAP_SYS_RAWIO` to a large 
 2. **`wd-unlocker-helper`** is a tiny headless binary (zero GUI/network/shell dependencies) installed with **only** `cap_sys_rawio+ep` — no `uid=0`, no `CAP_DAC_OVERRIDE`, and no `CAP_SYS_ADMIN`:
    - Because it lacks `CAP_DAC_OVERRIDE`, the kernel's ACLs prevent it from opening non-WD disks (like your system NVMe/SSD).
    - Before opening any path, it validates `/dev/sg<N>`, checks sysfs (`vendor == "WD"`, `type == "0"`, USB `idVendor == "1058"`), opens with `O_NOFOLLOW | O_CLOEXEC`, and verifies via `fstat` that the descriptor is a character device with SCSI generic major number `21`.
-   - It only speaks the hardcoded WD `probe` (`0xC0 0x45`, `0xD8`) and `unlock` (`0xC1 0xE1`) commands and never accepts arbitrary SCSI CDBs.
+   - It only speaks hardcoded WD security commands (`probe`, `unlock`, `set_password`) and never accepts arbitrary SCSI CDBs.
    - Passwords are sent over a private `stdin` pipe as JSON (zeroized on drop) — never via command-line arguments, environment variables, shell interpolation, or temporary files.
 3. **Partition re-enumeration via UDisks2:** Immediately after a successful unlock, the unprivileged `wd-unlocker` binary calls `org.freedesktop.UDisks2.Block.Rescan` over the system D-Bus (pure-Rust `zbus`). On Linux desktops, `org.freedesktop.udisks2.rescan` allows the active local user to trigger a kernel partition table re-read (`BLKRRPART`) without root or password prompts so the unlocked volume appears immediately in Files.
 

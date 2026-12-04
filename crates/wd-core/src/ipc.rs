@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::protocol::{CipherId, ProtocolError, SecurityStatus, UnlockOutcome};
+use crate::protocol::{
+    CipherId, ProtocolError, SecurityStatus, SetPasswordOutcome, UnlockOutcome,
+};
 use crate::sg::SgDevice;
 
 const HELPER_TIMEOUT: Duration = Duration::from_secs(25);
@@ -43,6 +45,12 @@ pub enum HelperRequest {
         #[serde(with = "serde_zeroizing_string")]
         password: Zeroizing<String>,
     },
+    SetPassword {
+        sg_device: String,
+        #[serde(with = "serde_zeroizing_string")]
+        new_password: Zeroizing<String>,
+        hint: Option<String>,
+    },
 }
 
 impl fmt::Debug for HelperRequest {
@@ -56,6 +64,14 @@ impl fmt::Debug for HelperRequest {
                 .debug_struct("Unlock")
                 .field("sg_device", sg_device)
                 .field("password", &"<redacted>")
+                .finish(),
+            Self::SetPassword {
+                sg_device, hint, ..
+            } => f
+                .debug_struct("SetPassword")
+                .field("sg_device", sg_device)
+                .field("new_password", &"<redacted>")
+                .field("has_hint", &hint.is_some())
                 .finish(),
         }
     }
@@ -71,6 +87,9 @@ pub enum ErrorKind {
     WrongPassword,
     UnlockBlocked,
     UnsupportedCipher,
+    InvalidInput,
+    PasswordAlreadySet,
+    DriveMustBeUnlocked,
     ProtocolError,
     HelperNotFound,
     HelperFailed,
@@ -100,6 +119,9 @@ impl From<ProtocolError> for HelperError {
             ProtocolError::WrongPassword { .. } => ErrorKind::WrongPassword,
             ProtocolError::UnlockBlocked => ErrorKind::UnlockBlocked,
             ProtocolError::UnsupportedCipher(_) => ErrorKind::UnsupportedCipher,
+            ProtocolError::PasswordEmpty | ProtocolError::HintTooLong => ErrorKind::InvalidInput,
+            ProtocolError::PasswordAlreadySet => ErrorKind::PasswordAlreadySet,
+            ProtocolError::DriveMustBeUnlocked => ErrorKind::DriveMustBeUnlocked,
             _ => ErrorKind::ProtocolError,
         };
         Self {
@@ -121,6 +143,7 @@ pub struct ProbeResult {
 pub enum HelperResponse {
     Probe(ProbeResult),
     Unlock { outcome: UnlockOutcome },
+    SetPassword { outcome: SetPasswordOutcome },
     Error(HelperError),
 }
 
@@ -283,9 +306,9 @@ pub fn probe_drive(sg_device: &str) -> Result<ProbeResult, HelperError> {
     match call_helper(&req)? {
         HelperResponse::Probe(res) => Ok(res),
         HelperResponse::Error(err) => Err(err),
-        HelperResponse::Unlock { .. } => Err(HelperError {
+        _ => Err(HelperError {
             kind: ErrorKind::HelperFailed,
-            message: "unexpected unlock response to probe request".to_string(),
+            message: "unexpected response to probe request".to_string(),
         }),
     }
 }
@@ -307,9 +330,35 @@ pub fn unlock_drive(
     match call_helper(&req)? {
         HelperResponse::Unlock { outcome } => Ok(outcome),
         HelperResponse::Error(err) => Err(err),
-        HelperResponse::Probe(_) => Err(HelperError {
+        _ => Err(HelperError {
             kind: ErrorKind::HelperFailed,
-            message: "unexpected probe response to unlock request".to_string(),
+            message: "unexpected response to unlock request".to_string(),
+        }),
+    }
+}
+
+pub fn set_drive_password(
+    sg_device: &str,
+    new_password: Zeroizing<String>,
+    hint: Option<String>,
+) -> Result<SetPasswordOutcome, HelperError> {
+    if running_as_root() {
+        let mut dev = SgDevice::open_wd_sg(sg_device)?;
+        let outcome = crate::protocol::set_password(&mut dev, &new_password, hint.as_deref())?;
+        return Ok(outcome);
+    }
+
+    let req = HelperRequest::SetPassword {
+        sg_device: sg_device.to_string(),
+        new_password,
+        hint,
+    };
+    match call_helper(&req)? {
+        HelperResponse::SetPassword { outcome } => Ok(outcome),
+        HelperResponse::Error(err) => Err(err),
+        _ => Err(HelperError {
+            kind: ErrorKind::HelperFailed,
+            message: "unexpected response to set_password request".to_string(),
         }),
     }
 }
@@ -327,6 +376,16 @@ mod tests {
         let dbg = format!("{req:?}");
         assert!(!dbg.contains("super-secret-pw"));
         assert!(dbg.contains("<redacted>"));
+
+        let set_req = HelperRequest::SetPassword {
+            sg_device: "/dev/sg0".to_string(),
+            new_password: Zeroizing::new("brand-new-secret".to_string()),
+            hint: Some("my hint".to_string()),
+        };
+        let set_dbg = format!("{set_req:?}");
+        assert!(!set_dbg.contains("brand-new-secret"));
+        assert!(!set_dbg.contains("my hint"));
+        assert!(set_dbg.contains("<redacted>"));
     }
 
     #[test]
@@ -383,5 +442,32 @@ mod tests {
         let ujson = serde_json::to_string(&unlock_resp).unwrap();
         let uback: HelperResponse = serde_json::from_str(&ujson).unwrap();
         assert_eq!(uback, unlock_resp);
+
+        let set_req = HelperRequest::SetPassword {
+            sg_device: "/dev/sg2".to_string(),
+            new_password: Zeroizing::new("p@ss!\"\\ \t🔑".to_string()),
+            hint: Some("favorite peak".to_string()),
+        };
+        let sjson = serde_json::to_string(&set_req).unwrap();
+        let spaused: HelperRequest = serde_json::from_str(&sjson).unwrap();
+        match spaused {
+            HelperRequest::SetPassword {
+                sg_device,
+                new_password,
+                hint,
+            } => {
+                assert_eq!(sg_device, "/dev/sg2");
+                assert_eq!(new_password.as_str(), "p@ss!\"\\ \t🔑");
+                assert_eq!(hint.as_deref(), Some("favorite peak"));
+            }
+            _ => panic!("expected SetPassword"),
+        }
+
+        let set_resp = HelperResponse::SetPassword {
+            outcome: SetPasswordOutcome::PasswordSet,
+        };
+        let srjson = serde_json::to_string(&set_resp).unwrap();
+        let srback: HelperResponse = serde_json::from_str(&srjson).unwrap();
+        assert_eq!(srback, set_resp);
     }
 }

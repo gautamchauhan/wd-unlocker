@@ -11,8 +11,13 @@ use eframe::egui::{
 };
 use wd_core::detect::{detect_wd_drives, DetectedDrive};
 use wd_core::format_size;
-use wd_core::ipc::{probe_drive, unlock_drive, ErrorKind, HelperError, ProbeResult};
-use wd_core::protocol::{CipherId, SecurityStatus, UnlockOutcome};
+use wd_core::ipc::{
+    probe_drive, set_drive_password, unlock_drive, ErrorKind, HelperError, ProbeResult,
+};
+use wd_core::protocol::{
+    normalize_and_validate_hint, CipherId, SecurityStatus, SetPasswordOutcome, UnlockOutcome,
+    MAX_HINT_UTF16_UNITS,
+};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::single_instance::{self, InstanceAcquire, SingleInstanceGuard};
@@ -26,6 +31,8 @@ pub enum PreviewMode {
     LockedFilled,
     LockedError,
     Unlocked,
+    NoLock,
+    SetPassword,
     Blocked,
     Empty,
 }
@@ -68,6 +75,16 @@ struct DriveEntry {
 }
 
 const PW_INPUT_ID_KEY: &str = "wd_unlocker_password_input";
+const NEW_PW_INPUT_ID_KEY: &str = "wd_unlocker_new_password_input";
+const CONFIRM_PW_INPUT_ID_KEY: &str = "wd_unlocker_confirm_password_input";
+const HINT_INPUT_ID_KEY: &str = "wd_unlocker_hint_input";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ActivePanel {
+    #[default]
+    Main,
+    SetPassword,
+}
 
 impl DriveEntry {
     fn is_locked(&self) -> bool {
@@ -90,6 +107,13 @@ impl DriveEntry {
             } => *likely_unlocked,
             DriveProbeState::NoSgDevice => self.drive.has_partitions,
         }
+    }
+
+    fn is_no_lock(&self) -> bool {
+        matches!(
+            &self.probe,
+            DriveProbeState::Hardware(p) if p.status == SecurityStatus::NoLock
+        )
     }
 
     fn is_blocked(&self) -> bool {
@@ -139,6 +163,7 @@ enum StatusIcon {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ButtonIcon {
     Unlock,
+    Lock,
     Folder,
     Scan,
 }
@@ -275,6 +300,10 @@ enum WorkerMsg {
         result: Result<UnlockOutcome, HelperError>,
         rescan_warning: Option<String>,
     },
+    SetPasswordFinished {
+        gen: u64,
+        result: Result<SetPasswordOutcome, HelperError>,
+    },
     RescanFinished {
         gen: u64,
         result: Result<bool, String>,
@@ -288,9 +317,15 @@ enum WorkerMsg {
 struct WdUnlockerApp {
     drives: Vec<DriveEntry>,
     selected_idx: usize,
+    active_panel: ActivePanel,
     password: Zeroizing<String>,
     show_password: bool,
     focus_password_next_frame: bool,
+    new_password: Zeroizing<String>,
+    confirm_password: Zeroizing<String>,
+    hint_input: String,
+    show_new_password: bool,
+    focus_panel_input_next_frame: bool,
     hide_form_until_unlocked: bool,
     status_banner: Option<(StatusTone, String)>,
     busy: bool,
@@ -311,6 +346,8 @@ struct WdUnlockerApp {
 impl Drop for WdUnlockerApp {
     fn drop(&mut self) {
         self.password.zeroize();
+        self.new_password.zeroize();
+        self.confirm_password.zeroize();
     }
 }
 
@@ -396,7 +433,10 @@ fn build_preview_drives(mode: PreviewMode) -> Vec<DriveEntry> {
     if mode == PreviewMode::Empty {
         return Vec::new();
     }
-    let unlocked = mode == PreviewMode::Unlocked;
+    let unlocked = matches!(
+        mode,
+        PreviewMode::Unlocked | PreviewMode::NoLock | PreviewMode::SetPassword
+    );
     let drive = DetectedDrive {
         block_device: "/dev/sda".to_string(),
         block_name: "sda".to_string(),
@@ -417,6 +457,16 @@ fn build_preview_drives(mode: PreviewMode) -> Vec<DriveEntry> {
         ),
         PreviewMode::Unlocked => (
             SecurityStatus::Unlocked,
+            None,
+            Some(VolumeInfo {
+                part_name: "sda1".to_string(),
+                label: Some("My Passport".to_string()),
+                fs_type: Some("ntfs".to_string()),
+                mount_point: Some("/media/user/My Passport".to_string()),
+            }),
+        ),
+        PreviewMode::NoLock | PreviewMode::SetPassword => (
+            SecurityStatus::NoLock,
             None,
             Some(VolumeInfo {
                 part_name: "sda1".to_string(),
@@ -518,12 +568,32 @@ impl WdUnlockerApp {
             None
         };
 
+        let initial_panel = if opts.preview == Some(PreviewMode::SetPassword) {
+            ActivePanel::SetPassword
+        } else {
+            ActivePanel::Main
+        };
+        let mut initial_new_pw = Zeroizing::new(String::with_capacity(256));
+        let mut initial_confirm_pw = Zeroizing::new(String::with_capacity(256));
+        let mut initial_hint = String::new();
+        if opts.preview == Some(PreviewMode::SetPassword) {
+            initial_new_pw.push_str("preview-pass");
+            initial_confirm_pw.push_str("preview-pass");
+            initial_hint.push_str("My favorite mountain trail");
+        }
+
         let mut app = Self {
             drives: Vec::new(),
             selected_idx: 0,
+            active_panel: initial_panel,
             password: initial_password,
             show_password: false,
             focus_password_next_frame: true,
+            new_password: initial_new_pw,
+            confirm_password: initial_confirm_pw,
+            hint_input: initial_hint,
+            show_new_password: false,
+            focus_panel_input_next_frame: false,
             hide_form_until_unlocked: false,
             status_banner: initial_banner,
             busy: false,
@@ -562,6 +632,27 @@ impl WdUnlockerApp {
         ctx.memory_mut(|m| {
             m.data.remove::<egui::text_edit::TextEditState>(pw_id);
         });
+    }
+
+    fn clear_panel_secrets(&mut self, ctx: &egui::Context) {
+        self.new_password.zeroize();
+        self.confirm_password.zeroize();
+        self.hint_input.clear();
+        self.show_new_password = false;
+        self.focus_panel_input_next_frame = false;
+        ctx.memory_mut(|m| {
+            m.data
+                .remove::<egui::text_edit::TextEditState>(egui::Id::new(NEW_PW_INPUT_ID_KEY));
+            m.data
+                .remove::<egui::text_edit::TextEditState>(egui::Id::new(CONFIRM_PW_INPUT_ID_KEY));
+            m.data
+                .remove::<egui::text_edit::TextEditState>(egui::Id::new(HINT_INPUT_ID_KEY));
+        });
+    }
+
+    fn close_panel(&mut self, ctx: &egui::Context) {
+        self.clear_panel_secrets(ctx);
+        self.active_panel = ActivePanel::Main;
     }
 
     fn start_refresh(&mut self, ctx: &egui::Context, clear_banner: bool) {
@@ -698,6 +789,63 @@ impl WdUnlockerApp {
                 result,
                 rescan_warning,
             });
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn start_set_password(&mut self, ctx: &egui::Context) {
+        if self.busy || self.preview_mode.is_some() {
+            return;
+        }
+        if self.new_password.is_empty() {
+            self.status_banner = Some((
+                StatusTone::Error,
+                "Please enter a new password.".to_string(),
+            ));
+            return;
+        }
+        if *self.new_password != *self.confirm_password {
+            self.status_banner = Some((StatusTone::Error, "Passwords do not match.".to_string()));
+            return;
+        }
+        let normalized_hint = match normalize_and_validate_hint(Some(&self.hint_input)) {
+            Ok(h) => h,
+            Err(err) => {
+                self.status_banner = Some((StatusTone::Error, err.to_string()));
+                return;
+            }
+        };
+        let Some(entry) = self.selected_drive() else {
+            self.status_banner = Some((StatusTone::Error, "No WD drive selected.".to_string()));
+            return;
+        };
+        if !entry.is_no_lock() {
+            self.status_banner = Some((
+                StatusTone::Error,
+                "Password lock can only be set on an unprotected drive.".to_string(),
+            ));
+            return;
+        }
+        let Some(sg_device) = entry.drive.sg_device.clone() else {
+            self.status_banner = Some((
+                StatusTone::Error,
+                "No /dev/sg* SCSI generic node found for this drive.".to_string(),
+            ));
+            return;
+        };
+
+        self.op_gen = self.op_gen.wrapping_add(1);
+        let gen = self.op_gen;
+        self.busy = true;
+        self.busy_label = "Enabling hardware password lock...".to_string();
+        self.status_banner = None;
+
+        let new_password = Zeroizing::new(self.new_password.as_str().to_string());
+        let tx = self.tx.clone();
+        let ctx_clone = ctx.clone();
+        std::thread::spawn(move || {
+            let result = set_drive_password(&sg_device, new_password, normalized_hint);
+            let _ = tx.send(WorkerMsg::SetPasswordFinished { gen, result });
             ctx_clone.request_repaint();
         });
     }
@@ -840,6 +988,12 @@ impl WdUnlockerApp {
                         }
                     }
 
+                    if self.active_panel == ActivePanel::SetPassword
+                        && !self.selected_drive().is_some_and(DriveEntry::is_no_lock)
+                    {
+                        self.close_panel(ctx);
+                    }
+
                     if self.post_unlock_polls.is_empty() && self.hide_form_until_unlocked {
                         self.hide_form_until_unlocked = false;
                     }
@@ -920,6 +1074,43 @@ impl WdUnlockerApp {
                             if should_refresh {
                                 self.start_refresh(ctx, false);
                             }
+                        }
+                    }
+                }
+                WorkerMsg::SetPasswordFinished { gen, result } => {
+                    if gen != self.op_gen {
+                        continue;
+                    }
+                    self.busy = false;
+                    self.busy_label.clear();
+
+                    match result {
+                        Ok(SetPasswordOutcome::PasswordSet) => {
+                            self.close_panel(ctx);
+                            self.status_banner = Some((
+                                StatusTone::Success,
+                                "Password lock enabled. Drive will lock on next reconnect."
+                                    .to_string(),
+                            ));
+                            self.start_refresh(ctx, false);
+                        }
+                        Err(err) => {
+                            let msg = match err.kind {
+                                ErrorKind::PermissionDeniedOpen => {
+                                    "Permission denied on /dev/sg*. Run ./install.sh once."
+                                        .to_string()
+                                }
+                                ErrorKind::PermissionDeniedRawIo => {
+                                    "Helper missing CAP_SYS_RAWIO. Run ./install.sh once."
+                                        .to_string()
+                                }
+                                ErrorKind::HelperNotFound => {
+                                    "wd-unlocker-helper not found. Run ./install.sh once."
+                                        .to_string()
+                                }
+                                _ => err.message,
+                            };
+                            self.status_banner = Some((StatusTone::Error, msg));
                         }
                     }
                 }
@@ -1137,6 +1328,26 @@ fn paint_button_icon(painter: &egui::Painter, center: Pos2, icon: ButtonIcon, co
                 Pos2::new(center.x + 1.5, center.y - 6.0),
                 Pos2::new(center.x + 3.2, center.y - 4.4),
                 Pos2::new(center.x + 3.2, center.y - 3.0),
+            ];
+            for seg in pts.windows(2) {
+                painter.line_segment([seg[0], seg[1]], shackle_stroke);
+            }
+        }
+        ButtonIcon::Lock => {
+            // Closed padlock silhouette
+            let body = Rect::from_min_max(
+                Pos2::new(center.x - 5.2, center.y - 0.6),
+                Pos2::new(center.x + 5.2, center.y + 6.4),
+            );
+            painter.rect_filled(body, CornerRadius::same(2), color);
+            let shackle_stroke = Stroke::new(1.6_f32, color);
+            let pts = [
+                Pos2::new(center.x - 3.2, center.y - 0.6),
+                Pos2::new(center.x - 3.2, center.y - 4.2),
+                Pos2::new(center.x - 1.5, center.y - 5.8),
+                Pos2::new(center.x + 1.5, center.y - 5.8),
+                Pos2::new(center.x + 3.2, center.y - 4.2),
+                Pos2::new(center.x + 3.2, center.y - 0.6),
             ];
             for seg in pts.windows(2) {
                 painter.line_segment([seg[0], seg[1]], shackle_stroke);
@@ -1666,6 +1877,8 @@ impl eframe::App for WdUnlockerApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.password.zeroize();
+        self.new_password.zeroize();
+        self.confirm_password.zeroize();
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -1695,6 +1908,9 @@ impl eframe::App for WdUnlockerApp {
         ctx.set_visuals(visuals);
 
         let mut submit_unlock = false;
+        let mut submit_set_password = false;
+        let mut cancel_panel = false;
+        let mut open_set_password = false;
         let mut submit_rescan = false;
         let mut submit_open_part: Option<String> = None;
         let mut trigger_refresh = false;
@@ -1885,6 +2101,7 @@ impl eframe::App for WdUnlockerApp {
                     );
                     if drive_changed {
                         self.clear_password(ctx);
+                        self.close_panel(ctx);
                         self.post_unlock_polls.clear();
                         self.status_banner = None;
                         self.hide_form_until_unlocked = false;
@@ -1893,6 +2110,51 @@ impl eframe::App for WdUnlockerApp {
                     body_ui.add_space(10.0);
                 }
 
+                let in_sub_panel = self.active_panel != ActivePanel::Main
+                    && self.selected_drive().is_some();
+
+                if in_sub_panel {
+                    // Compact Target Drive Strip (frees vertical space for password management forms)
+                    if let Some(entry) = self.selected_drive() {
+                        egui::Frame::NONE
+                            .fill(palette.card_bg)
+                            .stroke(Stroke::new(1.0_f32, palette.card_border))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(egui::Margin::symmetric(14, 9))
+                            .show(&mut body_ui, |ui| {
+                                let row_w = ui.available_width();
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(row_w, 22.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        ui.label(
+                                            RichText::new(&entry.drive.model)
+                                                .font(bold_font(13.5))
+                                                .color(palette.text_primary),
+                                        );
+                                        let (pill_text, pill_fg, pill_bg) = if entry.is_no_lock() {
+                                            ("UNENCRYPTED", palette.info, palette.info_bg)
+                                        } else {
+                                            ("UNLOCKED", palette.success, palette.success_bg)
+                                        };
+                                        draw_status_pill(ui, pill_text, pill_fg, pill_bg);
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                draw_mono_chip(
+                                                    ui,
+                                                    &entry.drive.block_device,
+                                                    &palette,
+                                                );
+                                            },
+                                        );
+                                    },
+                                );
+                            });
+                    }
+                    body_ui.add_space(12.0);
+                } else {
                 // === Hero Hardware Card ===
                 let drive_visual = match self.selected_drive() {
                     Some(e) if e.is_blocked() => DriveVisualState::Blocked,
@@ -2107,10 +2369,285 @@ impl eframe::App for WdUnlockerApp {
                     });
 
                 body_ui.add_space(12.0);
+                }
 
                 // === State-Specific Action Area ===
                 let selected_snapshot = self.selected_drive().cloned();
                 match selected_snapshot {
+                    Some(entry)
+                        if self.active_panel == ActivePanel::SetPassword && entry.is_no_lock() =>
+                    {
+                        if !self.busy && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            cancel_panel = true;
+                        }
+
+                        body_ui.label(
+                            RichText::new("Set Hardware Password")
+                                .font(bold_font(15.0))
+                                .color(palette.text_primary),
+                        );
+                        body_ui.add_space(2.0);
+                        body_ui.label(
+                            RichText::new(
+                                "Your drive stays accessible now and will require this password on next reconnect.",
+                            )
+                            .font(regular_font(12.0))
+                            .color(palette.text_secondary),
+                        );
+                        body_ui.add_space(12.0);
+
+                        let hint_utf16_len = self.hint_input.trim().encode_utf16().count();
+                        let hint_too_long = hint_utf16_len > MAX_HINT_UTF16_UNITS;
+                        let passwords_mismatch = !self.confirm_password.is_empty()
+                            && *self.new_password != *self.confirm_password;
+                        let can_submit = !self.busy
+                            && !self.new_password.is_empty()
+                            && *self.new_password == *self.confirm_password
+                            && !hint_too_long;
+
+                        // New Password
+                        body_ui.label(
+                            RichText::new("New Password")
+                                .font(bold_font(12.0))
+                                .color(palette.text_secondary),
+                        );
+                        body_ui.add_space(4.0);
+                        let new_pw_id = egui::Id::new(NEW_PW_INPUT_ID_KEY);
+                        let new_pw_focus = ctx.memory(|m| m.has_focus(new_pw_id));
+                        egui::Frame::NONE
+                            .fill(palette.input_bg)
+                            .stroke(Stroke::new(
+                                if new_pw_focus { 1.6_f32 } else { 1.0_f32 },
+                                if new_pw_focus {
+                                    palette.input_focus
+                                } else {
+                                    palette.input_border
+                                },
+                            ))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(12, 6))
+                            .show(&mut body_ui, |ui| {
+                                let row_w = ui.available_width();
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(row_w, 24.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        let edit_w = (ui.available_width() - 34.0).max(120.0);
+                                        let resp = ui.add(
+                                            egui::TextEdit::singleline(&mut *self.new_password)
+                                                .id(new_pw_id)
+                                                .frame(false)
+                                                .password(!self.show_new_password)
+                                                .font(regular_font(13.5))
+                                                .hint_text(
+                                                    RichText::new("Enter new disk password")
+                                                        .color(palette.text_muted),
+                                                )
+                                                .desired_width(edit_w)
+                                                .interactive(!self.busy),
+                                        );
+                                        if self.focus_panel_input_next_frame && !self.busy {
+                                            resp.request_focus();
+                                            self.focus_panel_input_next_frame = false;
+                                        }
+                                        let eye_resp = paint_eye_button(
+                                            ui,
+                                            self.show_new_password,
+                                            palette.text_secondary,
+                                            palette.secondary_hover,
+                                        )
+                                        .on_hover_text(if self.show_new_password {
+                                            "Hide passwords"
+                                        } else {
+                                            "Show passwords"
+                                        });
+                                        if !self.busy && eye_resp.clicked() {
+                                            self.show_new_password = !self.show_new_password;
+                                        }
+                                    },
+                                );
+                            });
+
+                        body_ui.add_space(9.0);
+
+                        // Confirm New Password
+                        body_ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Confirm New Password")
+                                    .font(bold_font(12.0))
+                                    .color(palette.text_secondary),
+                            );
+                            if passwords_mismatch {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new("Passwords do not match")
+                                                .font(bold_font(11.0))
+                                                .color(palette.error),
+                                        );
+                                    },
+                                );
+                            }
+                        });
+                        body_ui.add_space(4.0);
+                        let confirm_id = egui::Id::new(CONFIRM_PW_INPUT_ID_KEY);
+                        let confirm_focus = ctx.memory(|m| m.has_focus(confirm_id));
+                        let confirm_border = if passwords_mismatch {
+                            palette.error
+                        } else if confirm_focus {
+                            palette.input_focus
+                        } else {
+                            palette.input_border
+                        };
+                        egui::Frame::NONE
+                            .fill(palette.input_bg)
+                            .stroke(Stroke::new(
+                                if confirm_focus || passwords_mismatch {
+                                    1.6_f32
+                                } else {
+                                    1.0_f32
+                                },
+                                confirm_border,
+                            ))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(12, 6))
+                            .show(&mut body_ui, |ui| {
+                                let row_w = ui.available_width();
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(row_w, 24.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        let edit_w = (ui.available_width() - 4.0).max(120.0);
+                                        let resp = ui.add(
+                                            egui::TextEdit::singleline(&mut *self.confirm_password)
+                                                .id(confirm_id)
+                                                .frame(false)
+                                                .password(!self.show_new_password)
+                                                .font(regular_font(13.5))
+                                                .hint_text(
+                                                    RichText::new("Re-enter new disk password")
+                                                        .color(palette.text_muted),
+                                                )
+                                                .desired_width(edit_w)
+                                                .interactive(!self.busy),
+                                        );
+                                        if resp.lost_focus()
+                                            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                            && can_submit
+                                        {
+                                            submit_set_password = true;
+                                        }
+                                    },
+                                );
+                            });
+
+                        body_ui.add_space(9.0);
+
+                        // Optional Password Hint
+                        body_ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Password Hint (Optional)")
+                                    .font(bold_font(12.0))
+                                    .color(palette.text_secondary),
+                            );
+                            if hint_too_long {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{hint_utf16_len}/{MAX_HINT_UTF16_UNITS} max"
+                                            ))
+                                            .font(bold_font(11.0))
+                                            .color(palette.error),
+                                        );
+                                    },
+                                );
+                            }
+                        });
+                        body_ui.add_space(4.0);
+                        let hint_id = egui::Id::new(HINT_INPUT_ID_KEY);
+                        let hint_focus = ctx.memory(|m| m.has_focus(hint_id));
+                        let hint_border = if hint_too_long {
+                            palette.error
+                        } else if hint_focus {
+                            palette.input_focus
+                        } else {
+                            palette.input_border
+                        };
+                        egui::Frame::NONE
+                            .fill(palette.input_bg)
+                            .stroke(Stroke::new(
+                                if hint_focus || hint_too_long {
+                                    1.6_f32
+                                } else {
+                                    1.0_f32
+                                },
+                                hint_border,
+                            ))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(12, 6))
+                            .show(&mut body_ui, |ui| {
+                                let row_w = ui.available_width();
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(row_w, 24.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        let edit_w = (ui.available_width() - 4.0).max(120.0);
+                                        let resp = ui.add(
+                                            egui::TextEdit::singleline(&mut self.hint_input)
+                                                .id(hint_id)
+                                                .frame(false)
+                                                .font(regular_font(13.5))
+                                                .hint_text(
+                                                    RichText::new(
+                                                        "Optional reminder shown when locked",
+                                                    )
+                                                    .color(palette.text_muted),
+                                                )
+                                                .desired_width(edit_w)
+                                                .interactive(!self.busy),
+                                        );
+                                        if resp.lost_focus()
+                                            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                            && can_submit
+                                        {
+                                            submit_set_password = true;
+                                        }
+                                    },
+                                );
+                            });
+
+                        body_ui.add_space(14.0);
+                        let full_w = body_ui.available_width();
+                        body_ui.allocate_ui_with_layout(
+                            Vec2::new(full_w, 40.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 10.0;
+                                let cancel_w = 110.0;
+                                let submit_w = (full_w - cancel_w - 10.0).max(160.0);
+                                if secondary_button(ui, "Cancel", !self.busy, cancel_w, &palette)
+                                    .clicked()
+                                {
+                                    cancel_panel = true;
+                                }
+                                if primary_wd_button(
+                                    ui,
+                                    "Set Password",
+                                    Some(ButtonIcon::Lock),
+                                    can_submit,
+                                    submit_w,
+                                    &palette,
+                                )
+                                .clicked()
+                                {
+                                    submit_set_password = true;
+                                }
+                            },
+                        );
+                    }
                     Some(entry) if entry.is_locked() && !self.hide_form_until_unlocked => {
                         if let Some(hint) = entry.hint() {
                             egui::Frame::NONE
@@ -2233,11 +2770,23 @@ impl eframe::App for WdUnlockerApp {
                     }
                     Some(entry) if entry.is_unlocked() => {
                         if entry.drive.has_partitions || entry.volume.is_some() {
-                            let vol_desc = match entry.volume.as_ref().and_then(|v| v.label.as_deref()) {
-                                Some(lbl) => format!(
-                                    "Volume \"{lbl}\" is ready to browse. Hardware encryption re-locks automatically when ejected or disconnected."
-                                ),
-                                None => "Your drive is ready to browse. Hardware encryption re-locks automatically when ejected or disconnected.".to_string(),
+                            let is_no_lock = entry.is_no_lock();
+                            let (card_title, vol_desc) = if is_no_lock {
+                                let desc = match entry.volume.as_ref().and_then(|v| v.label.as_deref()) {
+                                    Some(lbl) => format!(
+                                        "Volume \"{lbl}\" is unprotected and ready to browse. You can enable a hardware password lock below."
+                                    ),
+                                    None => "This drive has no hardware password set. You can browse your files or enable a hardware password lock below.".to_string(),
+                                };
+                                ("Drive Ready — No Password Lock", desc)
+                            } else {
+                                let desc = match entry.volume.as_ref().and_then(|v| v.label.as_deref()) {
+                                    Some(lbl) => format!(
+                                        "Volume \"{lbl}\" is ready to browse. Hardware encryption re-locks automatically when ejected or disconnected."
+                                    ),
+                                    None => "Your drive is ready to browse. Hardware encryption re-locks automatically when ejected or disconnected.".to_string(),
+                                };
+                                ("Drive Unlocked & Ready", desc)
                             };
 
                             paint_accent_card(&mut body_ui, palette.success, &palette, |ui| {
@@ -2249,7 +2798,7 @@ impl eframe::App for WdUnlockerApp {
                                         ui.spacing_mut().item_spacing.x = 7.0;
                                         paint_status_icon(ui, StatusIcon::Check, palette.success);
                                         ui.label(
-                                            RichText::new("Drive Unlocked & Ready")
+                                            RichText::new(card_title)
                                                 .font(bold_font(13.5))
                                                 .color(palette.text_primary),
                                         );
@@ -2263,7 +2812,7 @@ impl eframe::App for WdUnlockerApp {
                                 );
                             });
 
-                            body_ui.add_space(14.0);
+                            body_ui.add_space(12.0);
                             let full_w = body_ui.available_width();
                             if let Some(ref vol) = entry.volume {
                                 let open_label = match vol.label.as_deref() {
@@ -2301,7 +2850,23 @@ impl eframe::App for WdUnlockerApp {
                             {
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                             }
+
+                            if is_no_lock {
+                                body_ui.add_space(10.0);
+                                if secondary_button(
+                                    &mut body_ui,
+                                    "Set Password Lock",
+                                    !self.busy,
+                                    full_w,
+                                    &palette,
+                                )
+                                .clicked()
+                                {
+                                    open_set_password = true;
+                                }
+                            }
                         } else {
+                            let is_no_lock = entry.is_no_lock();
                             paint_accent_card(&mut body_ui, palette.info, &palette, |ui| {
                                 let row_w = ui.available_width();
                                 ui.allocate_ui_with_layout(
@@ -2327,7 +2892,7 @@ impl eframe::App for WdUnlockerApp {
                                 );
                             });
 
-                            body_ui.add_space(14.0);
+                            body_ui.add_space(12.0);
                             let full_w = body_ui.available_width();
                             if primary_wd_button(
                                 &mut body_ui,
@@ -2340,6 +2905,20 @@ impl eframe::App for WdUnlockerApp {
                             .clicked()
                             {
                                 submit_rescan = true;
+                            }
+                            if is_no_lock {
+                                body_ui.add_space(10.0);
+                                if secondary_button(
+                                    &mut body_ui,
+                                    "Set Password Lock",
+                                    !self.busy,
+                                    full_w,
+                                    &palette,
+                                )
+                                .clicked()
+                                {
+                                    open_set_password = true;
+                                }
                             }
                         }
                     }
@@ -2557,8 +3136,18 @@ impl eframe::App for WdUnlockerApp {
 
         if trigger_refresh {
             self.start_refresh(ctx, true);
+        } else if cancel_panel {
+            self.close_panel(ctx);
+            self.status_banner = None;
+        } else if open_set_password {
+            self.clear_panel_secrets(ctx);
+            self.active_panel = ActivePanel::SetPassword;
+            self.focus_panel_input_next_frame = true;
+            self.status_banner = None;
         } else if submit_unlock {
             self.start_unlock(ctx);
+        } else if submit_set_password {
+            self.start_set_password(ctx);
         } else if submit_rescan {
             self.start_rescan(ctx);
         } else if let Some(part_name) = submit_open_part {
@@ -2615,7 +3204,7 @@ pub fn run_gui(opts: GuiOptions) -> Result<(), eframe::Error> {
         viewport: egui::ViewportBuilder::default()
             .with_title("WD Security — Disk Unlocker")
             .with_app_id("wd-unlocker")
-            .with_inner_size([520.0, 492.0])
+            .with_inner_size([520.0, 520.0])
             .with_resizable(false)
             .with_decorations(false)
             .with_transparent(true)
