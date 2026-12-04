@@ -15,6 +15,7 @@ pub const MAX_SALT_UTF16_UNITS: usize = 4;
 pub const MAX_HINT_UTF16_UNITS: usize = 101;
 const PASS_FLAG_CHANGE: u8 = 0x00;
 const PASS_FLAG_OLD_DEFAULT: u8 = 0x01;
+const PASS_FLAG_NEW_DEFAULT: u8 = 0x10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -146,6 +147,13 @@ pub struct ChangePasswordOutcome {
     pub hint_warning: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum DisablePasswordOutcome {
+    Disabled { hint_warning: Option<String> },
+    AlreadyDisabled,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScsiSense {
     pub sense_key: u8,
@@ -223,7 +231,7 @@ pub enum ProtocolError {
     #[error("Password hint cannot contain NUL characters")]
     InvalidHint,
 
-    #[error("Drive already has a password lock configured; use change-password instead")]
+    #[error("Drive already has a password lock configured; use change-password or disable-password instead")]
     PasswordAlreadySet,
 
     #[error("Drive has no password lock configured; use set-password instead")]
@@ -747,6 +755,69 @@ pub fn change_password<T: ScsiTransport>(
     }
 
     Ok(ChangePasswordOutcome { hint_warning })
+}
+
+pub fn disable_password<T: ScsiTransport>(
+    transport: &mut T,
+    current_password: &str,
+) -> Result<DisablePasswordOutcome, ProtocolError> {
+    let status = get_encryption_status(transport)?;
+    match status.security_status {
+        SecurityStatus::NoLock => return Ok(DisablePasswordOutcome::AlreadyDisabled),
+        SecurityStatus::Unlocked => {}
+        SecurityStatus::Locked => return Err(ProtocolError::DriveMustBeUnlocked),
+        SecurityStatus::LockedUnlockBlocked => return Err(ProtocolError::UnlockBlocked),
+        other => return Err(ProtocolError::UnexpectedStatus(other)),
+    }
+
+    if current_password.is_empty() {
+        return Err(ProtocolError::PasswordEmpty);
+    }
+
+    let pwblen = status
+        .cipher_id
+        .password_block_len()
+        .ok_or(ProtocolError::UnsupportedCipher(status.cipher_id))?;
+
+    let raw_hsb1 = read_hsb1_raw(transport)?;
+    let hsb1 = parse_hsb1(&raw_hsb1)?;
+
+    let old_hash = derive_password_hash(current_password, hsb1.iterations, &hsb1.salt_utf16);
+    let send_res = send_change_passphrase(
+        transport,
+        pwblen,
+        PASS_FLAG_NEW_DEFAULT,
+        Some(&old_hash),
+        None,
+    );
+    drop(old_hash);
+    if let Err(err) = send_res {
+        return Err(match err {
+            ProtocolError::ScsiCheckCondition { status, sense } => {
+                diagnose_auth_failure(transport, SecurityStatus::Unlocked, status, sense)
+            }
+            other => other,
+        });
+    }
+
+    let mut hint_warning = None;
+    match encode_hsb1_sector(Some(&raw_hsb1), hsb1.iterations, &hsb1.salt_utf16, None) {
+        Ok(cleared) if cleared != raw_hsb1 => {
+            if let Err(err) = write_hsb1_raw(transport, &cleared) {
+                hint_warning = Some(format!(
+                    "Password lock was disabled, but clearing the stored hint failed: {err}"
+                ));
+            }
+        }
+        Ok(_) => {}
+        Err(err) => {
+            hint_warning = Some(format!(
+                "Password lock was disabled, but encoding the cleared hint failed: {err}"
+            ));
+        }
+    }
+
+    Ok(DisablePasswordOutcome::Disabled { hint_warning })
 }
 
 pub fn probe<T: ScsiTransport>(
@@ -1630,5 +1701,276 @@ mod tests {
             }
             mock.assert_exhausted();
         }
+    }
+
+    #[test]
+    fn disable_password_256bit_sends_newdef_and_clears_stored_hint() {
+        let mut base = build_valid_hsb1(1000, "WDC.", Some("my secret trail"));
+        base[4..8].copy_from_slice(&[0x12, 0x34, 0x56, 0x78]);
+        let sum = base[..511].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+        base[511] = 0u8.wrapping_sub(sum);
+
+        let salt: Vec<u16> = "WDC.".encode_utf16().collect();
+        let expected_old = derive_password_hash("hello", 1000, &salt);
+        let expected_cleared = encode_hsb1_sector(Some(&base), 1000, &salt, None).unwrap();
+
+        let mut mock = MockTransport::new(vec![
+            MockStep::Read {
+                expected_opcode: 0xC0,
+                response: Ok(build_status_bytes(0x02, 0x28)),
+            },
+            MockStep::Read {
+                expected_opcode: 0xD8,
+                response: Ok(base.to_vec()),
+            },
+            MockStep::Write {
+                expected_cdb: vec![0xC1, 0xE2, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 72, 0x00],
+                expected_len: 72,
+                response: Ok(()),
+            },
+            MockStep::Write {
+                expected_cdb: vec![0xDA, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00],
+                expected_len: BLOCK_SIZE,
+                response: Ok(()),
+            },
+        ]);
+
+        let outcome = disable_password(&mut mock, "hello").unwrap();
+        assert_eq!(
+            outcome,
+            DisablePasswordOutcome::Disabled { hint_warning: None }
+        );
+        mock.assert_exhausted();
+
+        let c1e2 = &mock.written_payloads[0];
+        assert_eq!(&c1e2[0..8], &[0x45, 0, 0, 0x10, 0, 0, 0, 32]);
+        assert_eq!(&c1e2[8..40], &expected_old[..]);
+        assert_eq!(&c1e2[40..72], &[0u8; 32]);
+
+        assert_eq!(mock.written_payloads[1], expected_cleared.to_vec());
+        assert_eq!(&mock.written_payloads[1][4..8], &[0x12, 0x34, 0x56, 0x78]);
+    }
+
+    #[test]
+    fn disable_password_128bit_uses_40_byte_payload_and_skips_hsb1_write_when_no_hint() {
+        let hsb1 = build_valid_hsb1(1000, "WDC.", None);
+        let salt: Vec<u16> = "WDC.".encode_utf16().collect();
+        let expected_old = derive_password_hash("hello", 1000, &salt);
+
+        let mut mock = MockTransport::new(vec![
+            MockStep::Read {
+                expected_opcode: 0xC0,
+                response: Ok(build_status_bytes(0x02, 0x18)),
+            },
+            MockStep::Read {
+                expected_opcode: 0xD8,
+                response: Ok(hsb1.to_vec()),
+            },
+            MockStep::Write {
+                expected_cdb: vec![0xC1, 0xE2, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 40, 0x00],
+                expected_len: 40,
+                response: Ok(()),
+            },
+        ]);
+
+        let outcome = disable_password(&mut mock, "hello").unwrap();
+        assert_eq!(
+            outcome,
+            DisablePasswordOutcome::Disabled { hint_warning: None }
+        );
+        mock.assert_exhausted();
+
+        assert_eq!(mock.written_payloads.len(), 1);
+        let c1e2 = &mock.written_payloads[0];
+        assert_eq!(&c1e2[0..8], &[0x45, 0, 0, 0x10, 0, 0, 0, 16]);
+        assert_eq!(&c1e2[8..24], &expected_old[..16]);
+        assert_eq!(&c1e2[24..40], &[0u8; 16]);
+    }
+
+    #[test]
+    fn disable_password_already_disabled_skips_write() {
+        let mut mock = MockTransport::new(vec![MockStep::Read {
+            expected_opcode: 0xC0,
+            response: Ok(build_status_bytes(0x00, 0x28)),
+        }]);
+        assert_eq!(
+            disable_password(&mut mock, "irrelevant").unwrap(),
+            DisablePasswordOutcome::AlreadyDisabled
+        );
+        mock.assert_exhausted();
+    }
+
+    #[test]
+    fn disable_password_hint_clear_failure_returns_disabled_with_warning() {
+        let hsb1 = build_valid_hsb1(1000, "WDC.", Some("stale hint"));
+        let mut mock = MockTransport::new(vec![
+            MockStep::Read {
+                expected_opcode: 0xC0,
+                response: Ok(build_status_bytes(0x02, 0x30)),
+            },
+            MockStep::Read {
+                expected_opcode: 0xD8,
+                response: Ok(hsb1.to_vec()),
+            },
+            MockStep::Write {
+                expected_cdb: vec![0xC1, 0xE2, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 72, 0x00],
+                expected_len: 72,
+                response: Ok(()),
+            },
+            MockStep::Write {
+                expected_cdb: vec![0xDA, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00],
+                expected_len: BLOCK_SIZE,
+                response: Err(ProtocolError::ScsiCheckCondition {
+                    status: 0x02,
+                    sense: None,
+                }),
+            },
+        ]);
+
+        let outcome = disable_password(&mut mock, "hello").unwrap();
+        assert!(matches!(
+            outcome,
+            DisablePasswordOutcome::Disabled {
+                hint_warning: Some(_)
+            }
+        ));
+        mock.assert_exhausted();
+    }
+
+    #[test]
+    fn disable_password_wrong_password_lockout_and_transport_error_leave_hsb1_untouched() {
+        let hsb1 = build_valid_hsb1(1000, "WDC.", Some("keep me"));
+        let auth_sense = Some(ScsiSense {
+            sense_key: 0x05,
+            asc: 0x74,
+            ascq: 0x40,
+        });
+
+        let mut mock_wrong = MockTransport::new(vec![
+            MockStep::Read {
+                expected_opcode: 0xC0,
+                response: Ok(build_status_bytes(0x02, 0x28)),
+            },
+            MockStep::Read {
+                expected_opcode: 0xD8,
+                response: Ok(hsb1.to_vec()),
+            },
+            MockStep::Write {
+                expected_cdb: vec![0xC1, 0xE2, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 72, 0x00],
+                expected_len: 72,
+                response: Err(ProtocolError::ScsiCheckCondition {
+                    status: 0x02,
+                    sense: auth_sense,
+                }),
+            },
+            MockStep::Read {
+                expected_opcode: 0xC0,
+                response: Ok(build_status_bytes(0x02, 0x28)),
+            },
+        ]);
+        assert!(matches!(
+            disable_password(&mut mock_wrong, "wrong"),
+            Err(ProtocolError::WrongPassword { .. })
+        ));
+        mock_wrong.assert_exhausted();
+
+        let mut mock_blocked = MockTransport::new(vec![
+            MockStep::Read {
+                expected_opcode: 0xC0,
+                response: Ok(build_status_bytes(0x02, 0x28)),
+            },
+            MockStep::Read {
+                expected_opcode: 0xD8,
+                response: Ok(hsb1.to_vec()),
+            },
+            MockStep::Write {
+                expected_cdb: vec![0xC1, 0xE2, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 72, 0x00],
+                expected_len: 72,
+                response: Err(ProtocolError::ScsiCheckCondition {
+                    status: 0x02,
+                    sense: auth_sense,
+                }),
+            },
+            MockStep::Read {
+                expected_opcode: 0xC0,
+                response: Ok(build_status_bytes(0x06, 0x28)),
+            },
+        ]);
+        assert!(matches!(
+            disable_password(&mut mock_blocked, "wrong5"),
+            Err(ProtocolError::UnlockBlocked)
+        ));
+        mock_blocked.assert_exhausted();
+
+        let mut mock_aborted = MockTransport::new(vec![
+            MockStep::Read {
+                expected_opcode: 0xC0,
+                response: Ok(build_status_bytes(0x02, 0x28)),
+            },
+            MockStep::Read {
+                expected_opcode: 0xD8,
+                response: Ok(hsb1.to_vec()),
+            },
+            MockStep::Write {
+                expected_cdb: vec![0xC1, 0xE2, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 72, 0x00],
+                expected_len: 72,
+                response: Err(ProtocolError::ScsiCheckCondition {
+                    status: 0x02,
+                    sense: Some(ScsiSense {
+                        sense_key: 0x0B,
+                        asc: 0x00,
+                        ascq: 0x00,
+                    }),
+                }),
+            },
+        ]);
+        assert!(matches!(
+            disable_password(&mut mock_aborted, "hello"),
+            Err(ProtocolError::ScsiCheckCondition { .. })
+        ));
+        mock_aborted.assert_exhausted();
+    }
+
+    #[test]
+    fn disable_password_rejects_empty_password_and_invalid_states() {
+        let mut mock_empty = MockTransport::new(vec![MockStep::Read {
+            expected_opcode: 0xC0,
+            response: Ok(build_status_bytes(0x02, 0x28)),
+        }]);
+        assert!(matches!(
+            disable_password(&mut mock_empty, ""),
+            Err(ProtocolError::PasswordEmpty)
+        ));
+        mock_empty.assert_exhausted();
+
+        let mut mock_locked = MockTransport::new(vec![MockStep::Read {
+            expected_opcode: 0xC0,
+            response: Ok(build_status_bytes(0x01, 0x28)),
+        }]);
+        assert!(matches!(
+            disable_password(&mut mock_locked, "pw"),
+            Err(ProtocolError::DriveMustBeUnlocked)
+        ));
+        mock_locked.assert_exhausted();
+
+        let mut mock_blocked = MockTransport::new(vec![MockStep::Read {
+            expected_opcode: 0xC0,
+            response: Ok(build_status_bytes(0x06, 0x28)),
+        }]);
+        assert!(matches!(
+            disable_password(&mut mock_blocked, "pw"),
+            Err(ProtocolError::UnlockBlocked)
+        ));
+        mock_blocked.assert_exhausted();
+
+        let mut mock_bad_cipher = MockTransport::new(vec![MockStep::Read {
+            expected_opcode: 0xC0,
+            response: Ok(build_status_bytes(0x02, 0xFF)),
+        }]);
+        assert!(matches!(
+            disable_password(&mut mock_bad_cipher, "pw"),
+            Err(ProtocolError::UnsupportedCipher(CipherId::Unknown(0xFF)))
+        ));
+        mock_bad_cipher.assert_exhausted();
     }
 }

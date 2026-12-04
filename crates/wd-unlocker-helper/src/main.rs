@@ -61,6 +61,16 @@ fn handle_request(req: HelperRequest) -> HelperResponse {
             },
             Err(err) => HelperResponse::Error(HelperError::from(err)),
         },
+        HelperRequest::DisablePassword {
+            sg_device,
+            current_password,
+        } => match SgDevice::open_wd_sg(&sg_device) {
+            Ok(mut dev) => match protocol::disable_password(&mut dev, &current_password) {
+                Ok(outcome) => HelperResponse::DisablePassword { outcome },
+                Err(err) => HelperResponse::Error(HelperError::from(err)),
+            },
+            Err(err) => HelperResponse::Error(HelperError::from(err)),
+        },
     }
 }
 

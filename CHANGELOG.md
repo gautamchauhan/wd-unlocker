@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Hardware password lock removal for unlocked Western Digital drives via `wd-unlocker disable-password` CLI (`--device`, `--password-stdin`) and an inline **Remove Password** GUI confirmation panel, backed by `0xC1 0xE2` (`NEWDEF = 0x10`) and post-success HSB1 hint clearing (`0xDA`) in `wd-core` / `wd-unlocker-helper`.
 - Hardware password change (with optional password hint keep, update, or clear) for unlocked Western Digital drives via `wd-unlocker change-password` CLI (`--device`, `--hint`, `--clear-hint`, `--passwords-stdin`) and an inline **Change Password** GUI panel, backed by `0xC1 0xE2` (flags `0x00`) and post-success HSB1 updates (`0xDA`) in `wd-core` / `wd-unlocker-helper`.
 - Hardware password lock setup for unprotected (`NoLock`) Western Digital drives via `wd-unlocker set-password` CLI (`--device`, `--hint`, `--password-stdin`) and an inline **Set Password Lock** GUI panel, backed by Handy Store Block 1 verification (`0xDA`/`0xD8`) and `0xC1 0xE2` (`OLDDEF`) in `wd-core` / `wd-unlocker-helper`.
 - Custom WD-blue shield-and-padlock desktop application icon (`assets/icons/hicolor/`, 16x16 through 512x512 PNGs), embedded as the runtime window icon in `wd-unlocker` and installed into the user's `hicolor` icon theme by `install.sh` (and cleaned up by `uninstall.sh`).

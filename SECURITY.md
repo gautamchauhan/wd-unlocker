@@ -25,7 +25,7 @@ Include a description of the issue, reproduction steps or proof of concept, affe
 
 The security-sensitive attack surface includes:
 
-- **`wd-unlocker-helper` (`CAP_SYS_RAWIO`)**: Minimal headless binary installed with `cap_sys_rawio+ep` only (never setuid root, never `CAP_DAC_OVERRIDE` or `CAP_SYS_ADMIN`, and zero GUI/D-Bus/network dependencies). It must only accept hardcoded WD probe/unlock operations and never arbitrary SCSI CDBs.
+- **`wd-unlocker-helper` (`CAP_SYS_RAWIO`)**: Minimal headless binary installed with `cap_sys_rawio+ep` only (never setuid root, never `CAP_DAC_OVERRIDE` or `CAP_SYS_ADMIN`, and zero GUI/D-Bus/network dependencies). It must only accept hardcoded WD security operations (`probe`, `unlock`, `set_password`, `change_password`, `disable_password`) and never arbitrary SCSI CDBs.
 - **Device validation (`crates/wd-core/src/sg.rs`)**: Strict `/dev/sg<N>` path validation, sysfs verification (`vendor == "WD"`, `type == "0"`, USB `idVendor == "1058"`), `O_NOFOLLOW | O_CLOEXEC` open flags, and `fstat` verification of character device major number `21`.
 - **udev access rules (`udev/70-wd-unlocker.rules`)**: Scoped exclusively to `SUBSYSTEM=="scsi_generic"` devices with USB `idVendor=="1058"` and SCSI `type=="0"`, sorted before `73-seat-late.rules` so `TAG+="uaccess"` applies only to the active local desktop seat.
 - **Secret handling & IPC (`crates/wd-core/src/ipc.rs`, `crates/wd-core/src/protocol.rs`)**: Passwords and derived keys are passed only over a private `stdin` JSON pipe (never argv, environment variables, shell interpolation, or temp files) and zeroized in memory (`zeroize::Zeroizing`).
