@@ -151,6 +151,26 @@ pub fn parse_sense(buf: &[u8]) -> Option<ScsiSense> {
     }
 }
 
+fn transferred_len(data_len: usize, resid: c_int) -> usize {
+    let resid = resid.max(0) as usize;
+    data_len.saturating_sub(resid)
+}
+
+fn verify_write_transfer(expected: usize, resid: c_int) -> Result<(), ProtocolError> {
+    if resid > 0 {
+        let transferred = transferred_len(expected, resid);
+        return Err(ProtocolError::InvalidResponse(format!(
+            "SCSI short write ({transferred} of {expected} bytes transferred, resid={resid})"
+        )));
+    }
+    if resid < 0 {
+        return Err(ProtocolError::InvalidResponse(format!(
+            "SCSI write residual error (negative resid={resid} for {expected}-byte transfer)"
+        )));
+    }
+    Ok(())
+}
+
 pub struct SgDevice {
     file: File,
     path: String,
@@ -209,7 +229,7 @@ impl SgDevice {
         cdb: &[u8],
         data_ptr: *mut c_void,
         data_len: usize,
-    ) -> Result<usize, ProtocolError> {
+    ) -> Result<c_int, ProtocolError> {
         if cdb.is_empty() || cdb.len() > 16 {
             return Err(ProtocolError::InvalidResponse(format!(
                 "invalid SCSI CDB length {}",
@@ -282,8 +302,7 @@ impl SgDevice {
             });
         }
 
-        let resid = hdr.resid.max(0) as usize;
-        Ok(data_len.saturating_sub(resid))
+        Ok(hdr.resid)
     }
 
     fn execute_with_ua_retry(
@@ -292,7 +311,7 @@ impl SgDevice {
         cdb: &[u8],
         data_ptr: *mut c_void,
         data_len: usize,
-    ) -> Result<usize, ProtocolError> {
+    ) -> Result<c_int, ProtocolError> {
         for attempt in 0..=MAX_UA_RETRIES {
             match self.execute_once(direction, cdb, data_ptr, data_len) {
                 Err(ProtocolError::ScsiCheckCondition {
@@ -311,22 +330,23 @@ impl SgDevice {
 
 impl ScsiTransport for SgDevice {
     fn scsi_read(&mut self, cdb: &[u8], buf: &mut [u8]) -> Result<usize, ProtocolError> {
-        self.execute_with_ua_retry(
+        let resid = self.execute_with_ua_retry(
             SG_DXFER_FROM_DEV,
             cdb,
             buf.as_mut_ptr().cast::<c_void>(),
             buf.len(),
-        )
+        )?;
+        Ok(transferred_len(buf.len(), resid))
     }
 
     fn scsi_write(&mut self, cdb: &[u8], data: &[u8]) -> Result<(), ProtocolError> {
-        self.execute_with_ua_retry(
+        let resid = self.execute_with_ua_retry(
             SG_DXFER_TO_DEV,
             cdb,
             data.as_ptr() as *mut c_void,
             data.len(),
         )?;
-        Ok(())
+        verify_write_transfer(data.len(), resid)
     }
 }
 
@@ -438,5 +458,56 @@ mod tests {
         assert!(validate_wd_sg_sysfs(&root, "sg0").is_ok());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn transferred_len_and_verify_write_transfer_detect_short_writes() {
+        // Full transfer (resid == 0)
+        assert_eq!(transferred_len(512, 0), 512);
+        assert!(verify_write_transfer(512, 0).is_ok());
+        assert!(verify_write_transfer(0, 0).is_ok());
+
+        // Reads safely clamp negative resid to full buffer length so callers cannot over-slice
+        assert_eq!(transferred_len(40, -4), 40);
+        assert_eq!(transferred_len(40, c_int::MIN), 40);
+
+        // Partial write (resid > 0) must be rejected with transferred/expected counts and resid
+        assert_eq!(transferred_len(512, 12), 500);
+        let err = verify_write_transfer(512, 12).unwrap_err();
+        match err {
+            ProtocolError::InvalidResponse(msg) => {
+                assert!(msg.contains("500"), "unexpected message: {msg}");
+                assert!(msg.contains("512"), "unexpected message: {msg}");
+                assert!(msg.contains("resid=12"), "unexpected message: {msg}");
+            }
+            other => panic!("expected InvalidResponse, got {other:?}"),
+        }
+
+        // Complete non-transfer (resid == data_len), resid > data_len, and 0-byte write with resid > 0
+        assert_eq!(transferred_len(40, 40), 0);
+        assert!(matches!(
+            verify_write_transfer(40, 40),
+            Err(ProtocolError::InvalidResponse(_))
+        ));
+        assert_eq!(transferred_len(40, 100), 0);
+        assert!(matches!(
+            verify_write_transfer(40, 100),
+            Err(ProtocolError::InvalidResponse(_))
+        ));
+        assert!(matches!(
+            verify_write_transfer(0, 4),
+            Err(ProtocolError::InvalidResponse(_))
+        ));
+
+        // Negative resid on writes (overrun or signed wraparound) must be rejected
+        for bad_resid in [-1, -4, c_int::MIN] {
+            let err = verify_write_transfer(40, bad_resid).unwrap_err();
+            match err {
+                ProtocolError::InvalidResponse(msg) => {
+                    assert!(msg.contains("negative resid="), "unexpected message: {msg}");
+                }
+                other => panic!("expected InvalidResponse, got {other:?}"),
+            }
+        }
     }
 }
