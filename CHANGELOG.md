@@ -17,6 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Sanitized built-in GUI preview fixture data in `crates/wd-unlocker/src/gui.rs` to use generic placeholder serial, volume label, and mount path.
 - Hardened `install.sh` and `uninstall.sh` for clean `shellcheck` compliance.
 
+### Fixed
+- **Linux system light/dark theme detection:** queried the XDG Desktop Portal (`org.freedesktop.portal.Settings`) over session D-Bus with `GTK_THEME`, GTK `settings.ini`, and KDE `kdeglobals` fallbacks plus live `SettingChanged` updates, fixing the GUI always opening in dark mode on Ubuntu/Linux light desktops (`winit 0.30` returns `None` for `system_theme()` on Linux).
+
 ## [0.3.0] - 2026-12-03
 
 ### Changed

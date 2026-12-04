@@ -1,6 +1,7 @@
 mod cli;
 mod gui;
 mod single_instance;
+mod theme;
 mod udisks;
 
 use std::path::PathBuf;
