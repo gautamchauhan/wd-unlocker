@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- GitHub Actions CI workflow (`Rust (test, clippy, build)` and `Scripts & hygiene`) with pinned action SHAs, helper minimal-linkage check, `shellcheck`, udev rule invariant checks, and local-path hygiene check.
+- GitHub issue forms (bug report, feature request, config) and pull request template.
+- Security disclosure policy (`SECURITY.md`), release guide (`RELEASING.md`), and repository engineering guidelines (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`).
+- Sanitized dark and light mode UI screenshots in `docs/images/` embedded in `README.md`, along with CI/release badges, trademark disclaimer, and security callout.
+
+### Changed
+- Sanitized built-in GUI preview fixture data in `crates/wd-unlocker/src/gui.rs` to use generic placeholder serial, volume label, and mount path.
+- Hardened `install.sh` and `uninstall.sh` for clean `shellcheck` compliance.
+
 ## [0.3.0] - 2026-12-03
 
 ### Changed

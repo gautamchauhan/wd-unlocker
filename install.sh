@@ -18,7 +18,7 @@ if [ "${EUID}" -eq 0 ]; then
     exit 1
 fi
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 
 if ! command -v cargo >/dev/null 2>&1; then
     echo "Error: 'cargo' (Rust toolchain) was not found in PATH."

@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  RUST_VERSION: "1.99.1"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: Rust (test, clippy, build)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install "${RUST_VERSION}" --profile minimal --component clippy
+          rustup default "${RUST_VERSION}"
+          rustc --version
+          cargo --version
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Run workspace unit tests
+        run: cargo test --workspace
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build release workspace
+        run: cargo build --release --workspace
+
+      - name: Verify wd-unlocker-helper minimal linkage
+        run: |
+          ldd target/release/wd-unlocker-helper
+          ! ldd target/release/wd-unlocker-helper | grep -iE 'x11|wayland|gl|gtk|dbus|python'
+
+  scripts-and-hygiene:
+    name: Scripts & hygiene
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check bash syntax
+        run: bash -n install.sh uninstall.sh
+
+      - name: Lint shell scripts with shellcheck
+        run: shellcheck install.sh uninstall.sh
+
+      - name: Validate udev rule invariants
+        run: |
+          test -f udev/70-wd-unlocker.rules
+          grep -q 'TAG+="uaccess"' udev/70-wd-unlocker.rules
+          ! grep -E 'ATTRS\{idVendor\}.*ATTRS\{type\}|ATTRS\{type\}.*ATTRS\{idVendor\}' udev/70-wd-unlocker.rules
+
+      - name: Check for hardcoded local home paths
+        run: |
+          ! git grep -nE '(/home/|/Users/)[a-zA-Z0-9._-]+/' -- ':!.github/workflows/ci.yml'
