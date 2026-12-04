@@ -10,7 +10,7 @@ use wd_core::detect::{detect_wd_drives, DetectedDrive};
 use wd_core::format_size;
 use wd_core::ipc::{
     change_drive_password, disable_drive_password, probe_drive, set_drive_password, unlock_drive,
-    ErrorKind, HelperError, ProbeResult,
+    ErrorKind, HelperError, ProbeResult, MAX_PASSWORD_BYTES,
 };
 use wd_core::protocol::{
     normalize_and_validate_hint, ChangePasswordOutcome, DisablePasswordOutcome, HintUpdate,
@@ -20,8 +20,6 @@ use wd_core::sg::validate_sg_path;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::udisks;
-
-const MAX_PASSWORD_STDIN_BYTES: usize = 16 * 1024;
 
 // Async-signal-safe storage for restoring terminal ECHO if Ctrl+C (SIGINT) or SIGTERM
 // interrupts interactive password entry.
@@ -1099,14 +1097,18 @@ fn drive_target(drive: &DetectedDrive) -> Result<TargetDevice, String> {
 fn read_line_zeroized<R: Read>(reader: &mut R, label: &str) -> io::Result<Zeroizing<String>> {
     let mut bytes = Zeroizing::new(Vec::with_capacity(256));
     let mut b = [0u8; 1];
+    let mut saw_newline = false;
     loop {
         match reader.read(&mut b) {
             Ok(0) => break,
             Ok(_) => {
                 if b[0] == b'\n' {
+                    saw_newline = true;
                     break;
                 }
-                if bytes.len() >= MAX_PASSWORD_STDIN_BYTES {
+                // Allow one extra byte before '\n' so an exact MAX_PASSWORD_BYTES line
+                // terminated with CRLF ("\r\n") still succeeds after stripping '\r'.
+                if bytes.len() > MAX_PASSWORD_BYTES {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!("{label} exceeds maximum allowed length"),
@@ -1118,8 +1120,14 @@ fn read_line_zeroized<R: Read>(reader: &mut R, label: &str) -> io::Result<Zeroiz
             Err(e) => return Err(e),
         }
     }
-    if bytes.ends_with(b"\r") {
+    if saw_newline && bytes.ends_with(b"\r") {
         bytes.pop();
+    }
+    if bytes.len() > MAX_PASSWORD_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{label} exceeds maximum allowed length"),
+        ));
     }
     let s = String::from_utf8(std::mem::take(&mut *bytes)).map_err(|e| {
         let mut bad = e.into_bytes();
@@ -1154,34 +1162,36 @@ fn read_two_passwords_from_reader<R: Read>(
     Ok((cur, new_pw))
 }
 
-fn read_password_from_stdin() -> io::Result<Zeroizing<String>> {
+fn read_password_from_reader<R: Read>(reader: &mut R) -> io::Result<Zeroizing<String>> {
     let mut raw = Zeroizing::new(Vec::with_capacity(256));
-    io::stdin()
-        .lock()
-        .take((MAX_PASSWORD_STDIN_BYTES + 1) as u64)
+    // Read up to MAX_PASSWORD_BYTES + 2 ("\r\n") + 1 sentinel byte.
+    reader
+        .take((MAX_PASSWORD_BYTES + 3) as u64)
         .read_to_end(&mut raw)?;
-    if raw.len() > MAX_PASSWORD_STDIN_BYTES {
+    if raw.ends_with(b"\n") {
+        raw.pop();
+        if raw.ends_with(b"\r") {
+            raw.pop();
+        }
+    }
+    if raw.len() > MAX_PASSWORD_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "password input exceeds maximum allowed size",
         ));
     }
-    let mut s = Zeroizing::new(String::from_utf8(std::mem::take(&mut *raw)).map_err(|e| {
+    let s = Zeroizing::new(String::from_utf8(std::mem::take(&mut *raw)).map_err(|e| {
         let mut bad = e.into_bytes();
         bad.zeroize();
         io::Error::new(io::ErrorKind::InvalidData, "password is not valid UTF-8")
     })?);
-    strip_trailing_newline(&mut s);
     Ok(s)
 }
 
-fn strip_trailing_newline(s: &mut Zeroizing<String>) {
-    if s.ends_with('\n') {
-        s.pop();
-        if s.ends_with('\r') {
-            s.pop();
-        }
-    }
+fn read_password_from_stdin() -> io::Result<Zeroizing<String>> {
+    let stdin = io::stdin();
+    let mut locked = stdin.lock();
+    read_password_from_reader(&mut locked)
 }
 
 struct EchoGuard {
@@ -1311,5 +1321,61 @@ mod tests {
 
         let mut trailing_blank = Cursor::new(b"old\nnew\n\n".as_slice());
         assert!(read_two_passwords_from_reader(&mut trailing_blank).is_err());
+    }
+
+    #[test]
+    fn password_stdin_readers_enforce_max_password_bytes_with_lf_and_crlf() {
+        let exact = "a".repeat(MAX_PASSWORD_BYTES);
+        let too_long = "a".repeat(MAX_PASSWORD_BYTES + 1);
+
+        // Single-password reader: exact length accepted with none, LF, and CRLF
+        for suffix in ["", "\n", "\r\n"] {
+            let input = format!("{exact}{suffix}");
+            let mut cur = Cursor::new(input.as_bytes());
+            let pw = read_password_from_reader(&mut cur).unwrap();
+            assert_eq!(pw.len(), MAX_PASSWORD_BYTES);
+        }
+
+        // Single-password reader: MAX + 1 rejected with and without newline
+        for suffix in ["", "\n", "\r\n"] {
+            let input = format!("{too_long}{suffix}");
+            let mut cur = Cursor::new(input.as_bytes());
+            assert!(read_password_from_reader(&mut cur).is_err());
+        }
+
+        // Two-password reader: exact length accepted with LF and CRLF
+        for sep in ["\n", "\r\n"] {
+            let input = format!("{exact}{sep}{exact}{sep}");
+            let mut cur = Cursor::new(input.as_bytes());
+            let (p1, p2) = read_two_passwords_from_reader(&mut cur).unwrap();
+            assert_eq!(p1.len(), MAX_PASSWORD_BYTES);
+            assert_eq!(p2.len(), MAX_PASSWORD_BYTES);
+        }
+
+        // Two-password reader: MAX + 1 rejected on either line (with or without trailing newline)
+        let mut cur_first = Cursor::new(format!("{too_long}\n{exact}\n").into_bytes());
+        assert!(read_two_passwords_from_reader(&mut cur_first).is_err());
+
+        let mut cur_second = Cursor::new(format!("{exact}\n{too_long}").into_bytes());
+        assert!(read_two_passwords_from_reader(&mut cur_second).is_err());
+
+        // Bare trailing '\r' without '\n' is preserved when within limit and rejected at MAX + 1
+        let mut cur_single_cr = Cursor::new(b"pass\r".as_slice());
+        assert_eq!(
+            read_password_from_reader(&mut cur_single_cr)
+                .unwrap()
+                .as_str(),
+            "pass\r"
+        );
+        let mut cur_single_cr_over = Cursor::new(format!("{exact}\r").into_bytes());
+        assert!(read_password_from_reader(&mut cur_single_cr_over).is_err());
+
+        let mut cur_two_cr = Cursor::new(b"old\nnew\r".as_slice());
+        let (p1_cr, p2_cr) = read_two_passwords_from_reader(&mut cur_two_cr).unwrap();
+        assert_eq!(p1_cr.as_str(), "old");
+        assert_eq!(p2_cr.as_str(), "new\r");
+
+        let mut cur_two_cr_over = Cursor::new(format!("{exact}\n{exact}\r").into_bytes());
+        assert!(read_two_passwords_from_reader(&mut cur_two_cr_over).is_err());
     }
 }

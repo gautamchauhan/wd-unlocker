@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Hardened `install.sh` and `uninstall.sh` for clean `shellcheck` compliance.
 
 ### Fixed
+- **Aligned CLI and helper stdin size limits:** shared `MAX_PASSWORD_BYTES` (4 KiB) and `MAX_HELPER_STDIN_BYTES` (64 KiB) constants in `wd-core::ipc` so valid CLI passwords (including worst-case JSON escaping and two-password rotation requests) are never rejected by `wd-unlocker-helper`, and fixed trailing `\n`/`\r\n` boundary handling on stdin readers.
 - **SCSI short-write detection:** `SgDevice::scsi_write` now verifies that the actual transferred byte count (`data.len()` minus `SG_IO` residual `resid`) matches the full payload length, returning an error on short writes instead of treating them as success.
 - **`install.sh` prebuilt release tarball support:** automatically installs bundled `wd-unlocker` and `wd-unlocker-helper` binaries from extracted release tarballs without requiring `cargo`, while continuing to build from source in git checkouts (with optional `--prebuilt` and `--from-source` overrides).
 - **Linux system light/dark theme detection:** queried the XDG Desktop Portal (`org.freedesktop.portal.Settings`) over session D-Bus with `GTK_THEME`, GTK `settings.ini`, and KDE `kdeglobals` fallbacks plus live `SettingChanged` updates, fixing the GUI always opening in dark mode on Ubuntu/Linux light desktops (`winit 0.30` returns `None` for `system_theme()` on Linux).
