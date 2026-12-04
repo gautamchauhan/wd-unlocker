@@ -2569,49 +2569,33 @@ impl eframe::App for WdUnlockerApp {
     }
 }
 
-/// Generate a crisp 32x32 RGBA WD blue padlock icon in memory.
+const APP_ICON_PNG: &[u8] =
+    include_bytes!("../../../assets/icons/hicolor/128x128/apps/wd-unlocker.png");
+
+/// Decode the embedded 128x128 RGBA application icon PNG.
 fn build_app_icon() -> egui::IconData {
-    let size = 32usize;
-    let mut rgba = vec![0u8; size * size * 4];
-    for y in 0..size {
-        for x in 0..size {
-            let dx = x as f32 - 15.5;
-            let dy = y as f32 - 15.5;
-            let dist = (dx * dx + dy * dy).sqrt();
-            let idx = (y * size + x) * 4;
-            if dist <= 14.8 {
-                rgba[idx] = 0;
-                rgba[idx + 1] = 103;
-                rgba[idx + 2] = 179;
-                rgba[idx + 3] = 255;
-
-                let in_body = (9..=22).contains(&x) && (15..=24).contains(&y);
-                let sx = x as f32 - 15.5;
-                let sy = y as f32 - 14.5;
-                let sdist = (sx * sx + sy * sy).sqrt();
-                let in_shackle = y <= 15 && (3.6..=6.2).contains(&sdist);
-
-                if in_body || in_shackle {
-                    rgba[idx] = 248;
-                    rgba[idx + 1] = 250;
-                    rgba[idx + 2] = 255;
-                    rgba[idx + 3] = 255;
-                }
-                let kx = x as f32 - 15.5;
-                let ky = y as f32 - 19.5;
-                if (kx * kx + ky * ky).sqrt() <= 1.8 {
-                    rgba[idx] = 0;
-                    rgba[idx + 1] = 103;
-                    rgba[idx + 2] = 179;
-                    rgba[idx + 3] = 255;
-                }
-            }
-        }
-    }
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(APP_ICON_PNG));
+    decoder.set_transformations(
+        png::Transformations::EXPAND | png::Transformations::STRIP_16 | png::Transformations::ALPHA,
+    );
+    let mut reader = decoder
+        .read_info()
+        .expect("embedded wd-unlocker icon PNG header should be valid");
+    let buf_len = reader
+        .output_buffer_size()
+        .expect("embedded wd-unlocker icon PNG buffer size should be known");
+    let mut rgba = vec![0u8; buf_len];
+    let info = reader
+        .next_frame(&mut rgba)
+        .expect("embedded wd-unlocker icon PNG frame should decode");
+    rgba.truncate(info.buffer_size());
+    assert_eq!(info.color_type, png::ColorType::Rgba);
+    assert_eq!(info.bit_depth, png::BitDepth::Eight);
+    assert_eq!(rgba.len(), (info.width as usize) * (info.height as usize) * 4);
     egui::IconData {
         rgba,
-        width: size as u32,
-        height: size as u32,
+        width: info.width,
+        height: info.height,
     }
 }
 
@@ -2644,4 +2628,22 @@ pub fn run_gui(opts: GuiOptions) -> Result<(), eframe::Error> {
         options,
         Box::new(move |cc| Ok(Box::new(WdUnlockerApp::new(cc, opts, guard)))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_icon_decodes_clean_rgba() {
+        let icon = build_app_icon();
+        assert_eq!(icon.width, 128);
+        assert_eq!(icon.height, 128);
+        assert_eq!(icon.rgba.len(), 128 * 128 * 4);
+        // Outer corner outside the squircle should be transparent
+        assert_eq!(icon.rgba[3], 0);
+        // Center pixel inside the icon should be opaque
+        let center_idx = (64 * 128 + 64) * 4;
+        assert_eq!(icon.rgba[center_idx + 3], 255);
+    }
 }

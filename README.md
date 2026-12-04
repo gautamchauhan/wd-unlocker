@@ -48,7 +48,7 @@ What `./install.sh` does:
 2. Installs `/usr/local/bin/wd-unlocker` (fully unprivileged GUI + CLI)
 3. Installs `/usr/local/libexec/wd-unlocker-helper` and grants it **`cap_sys_rawio+ep`** only (not setuid root)
 4. Installs `/etc/udev/rules.d/70-wd-unlocker.rules` granting your active desktop user `uaccess` ACL access to WD USB `/dev/sg*` nodes and reloads udev
-5. Creates an Applications menu entry (`~/.local/share/applications/wd-unlocker.desktop`)
+5. Installs the application icons (`~/.local/share/icons/hicolor/`) and creates an Applications menu entry (`~/.local/share/applications/wd-unlocker.desktop`)
 
 > **Note:** If your WD drive was already plugged in before running `./install.sh`, unplug and reconnect it once if you see a permission error so udev applies the `uaccess` ACL.
 
@@ -112,6 +112,8 @@ To avoid running the GUI as root (`uid=0`) or giving `CAP_SYS_RAWIO` to a large 
 ## Workspace Layout
 
 ```text
+assets/
+└── icons/hicolor/        # Application icons (16x16 through 512x512 PNG)
 crates/
 ├── wd-core/              # Pure-Rust WD SCSI protocol, SG_IO transport, sysfs detection, IPC
 ├── wd-unlocker-helper/   # Minimal CAP_SYS_RAWIO helper (probe & unlock only)
@@ -126,7 +128,7 @@ udev/
 ./uninstall.sh
 ```
 
-This removes `/usr/local/bin/wd-unlocker`, `/usr/local/libexec/wd-unlocker-helper`, `/etc/udev/rules.d/70-wd-unlocker.rules`, and the desktop entry.
+This removes `/usr/local/bin/wd-unlocker`, `/usr/local/libexec/wd-unlocker-helper`, `/etc/udev/rules.d/70-wd-unlocker.rules`, the desktop entry, and the installed application icons.
 
 ## Troubleshooting
 

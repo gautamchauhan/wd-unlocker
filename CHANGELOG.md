@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Custom WD-blue shield-and-padlock desktop application icon (`assets/icons/hicolor/`, 16x16 through 512x512 PNGs), embedded as the runtime window icon in `wd-unlocker` and installed into the user's `hicolor` icon theme by `install.sh` (and cleaned up by `uninstall.sh`).
 - GitHub Actions CI workflow (`Rust (test, clippy, build)` and `Scripts & hygiene`) with pinned action SHAs, helper minimal-linkage check, `shellcheck`, udev rule invariant checks, and local-path hygiene check.
 - GitHub issue forms (bug report, feature request, config) and pull request template.
 - Security disclosure policy (`SECURITY.md`), release guide (`RELEASING.md`), and repository engineering guidelines (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`).
