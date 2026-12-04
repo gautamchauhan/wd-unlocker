@@ -1,7 +1,7 @@
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -12,8 +12,8 @@ pub enum InstanceAcquire {
 }
 
 pub struct SingleInstanceGuard {
-    _lock_file: File,
-    sock_path: PathBuf,
+    _lock_file: Option<File>,
+    sock_path: Option<PathBuf>,
     listener: Option<UnixListener>,
 }
 
@@ -43,23 +43,55 @@ impl SingleInstanceGuard {
 
 impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.sock_path);
+        if let Some(ref sock_path) = self.sock_path {
+            let _ = fs::remove_file(sock_path);
+        }
     }
 }
 
-fn runtime_dir() -> PathBuf {
+fn verify_private_dir(dir: &Path, uid: u32) -> bool {
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return false;
+    };
+    meta.file_type().is_dir() && meta.uid() == uid && (meta.mode() & 0o077) == 0
+}
+
+fn ensure_private_runtime_dir(uid: u32) -> Option<PathBuf> {
     if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
         let p = PathBuf::from(dir.trim());
-        if !p.as_os_str().is_empty() && p.is_dir() {
-            return p;
+        if !p.as_os_str().is_empty() && verify_private_dir(&p, uid) {
+            return Some(p);
         }
     }
-    PathBuf::from("/tmp")
+
+    // Fallback to a private 0o700 per-user directory inside /tmp (verified not a symlink,
+    // owned by uid, and not group/world accessible).
+    let fallback = PathBuf::from(format!("/tmp/wd-unlocker-{uid}"));
+    if !fallback.exists() {
+        let _ = fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&fallback);
+    }
+    if verify_private_dir(&fallback, uid) {
+        Some(fallback)
+    } else {
+        None
+    }
+}
+
+fn no_lock_guard() -> InstanceAcquire {
+    InstanceAcquire::Primary(SingleInstanceGuard {
+        _lock_file: None,
+        sock_path: None,
+        listener: None,
+    })
 }
 
 pub fn acquire() -> InstanceAcquire {
-    let dir = runtime_dir();
     let uid = unsafe { libc::geteuid() };
+    let Some(dir) = ensure_private_runtime_dir(uid) else {
+        return no_lock_guard();
+    };
     acquire_in(&dir, uid)
 }
 
@@ -73,44 +105,59 @@ pub fn acquire_in(dir: &Path, uid: u32) -> InstanceAcquire {
         .write(true)
         .truncate(false)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(&lock_path)
     else {
-        // If we cannot open the lock file at all, still let the app run.
-        let dummy = OpenOptions::new()
-            .read(true)
-            .open("/dev/null")
-            .expect("open /dev/null");
-        return InstanceAcquire::Primary(SingleInstanceGuard {
-            _lock_file: dummy,
-            sock_path,
-            listener: None,
-        });
+        return no_lock_guard();
     };
 
-    let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if rc != 0 {
+    // Confirm the lock file is a regular file owned by this user.
+    let Ok(meta) = lock_file.metadata() else {
+        return no_lock_guard();
+    };
+    if !meta.file_type().is_file() || meta.uid() != uid {
+        return no_lock_guard();
+    }
+
+    loop {
+        let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            break;
+        }
         let err = std::io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
-            if let Ok(mut stream) = UnixStream::connect(&sock_path) {
-                let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
-                let _ = stream.write_all(b"ACTIVATE\n");
-                let _ = stream.flush();
+        match err.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::EWOULDBLOCK) => {
+                if let Ok(mut stream) = UnixStream::connect(&sock_path) {
+                    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+                    let _ = stream.write_all(b"ACTIVATE\n");
+                    let _ = stream.flush();
+                }
+                return InstanceAcquire::AlreadyRunning;
             }
-            return InstanceAcquire::AlreadyRunning;
+            _ => {
+                // Unexpected flock error: do not unlink or overwrite another instance's socket.
+                return no_lock_guard();
+            }
         }
     }
 
     let _ = fs::remove_file(&sock_path);
-    let listener = UnixListener::bind(&sock_path).ok();
-    if listener.is_some() {
-        let _ = fs::set_permissions(&sock_path, Permissions::from_mode(0o600));
+    match UnixListener::bind(&sock_path) {
+        Ok(listener) => {
+            let _ = fs::set_permissions(&sock_path, Permissions::from_mode(0o600));
+            InstanceAcquire::Primary(SingleInstanceGuard {
+                _lock_file: Some(lock_file),
+                sock_path: Some(sock_path),
+                listener: Some(listener),
+            })
+        }
+        Err(_) => InstanceAcquire::Primary(SingleInstanceGuard {
+            _lock_file: Some(lock_file),
+            sock_path: None,
+            listener: None,
+        }),
     }
-
-    InstanceAcquire::Primary(SingleInstanceGuard {
-        _lock_file: lock_file,
-        sock_path,
-        listener,
-    })
 }
 
 #[cfg(test)]
@@ -130,9 +177,10 @@ mod tests {
             "wd_unlocker_si_{}_{nanos}",
             std::process::id()
         ));
-        fs::create_dir_all(&dir).unwrap();
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let uid = unsafe { libc::geteuid() };
 
-        let mut primary = match acquire_in(&dir, 1000) {
+        let mut primary = match acquire_in(&dir, uid) {
             InstanceAcquire::Primary(g) => g,
             InstanceAcquire::AlreadyRunning => panic!("first acquire should be primary"),
         };
@@ -145,7 +193,7 @@ mod tests {
 
         // Second acquire must report AlreadyRunning and notify the primary.
         assert!(matches!(
-            acquire_in(&dir, 1000),
+            acquire_in(&dir, uid),
             InstanceAcquire::AlreadyRunning
         ));
 
@@ -160,7 +208,7 @@ mod tests {
         // Dropping the primary releases the lock for a future instance.
         drop(primary);
         assert!(matches!(
-            acquire_in(&dir, 1000),
+            acquire_in(&dir, uid),
             InstanceAcquire::Primary(_)
         ));
 

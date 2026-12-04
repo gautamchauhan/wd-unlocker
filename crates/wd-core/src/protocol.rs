@@ -311,7 +311,7 @@ pub fn derive_password_hash(
     iterations: u32,
     salt_utf16: &[u16],
 ) -> Zeroizing<[u8; 32]> {
-    debug_assert!(iterations >= 1);
+    let iters = iterations.max(1);
     let mut input = Zeroizing::new(Vec::with_capacity(
         (salt_utf16.len() + password.len()) * 2,
     ));
@@ -322,11 +322,15 @@ pub fn derive_password_hash(
         input.extend_from_slice(&u.to_le_bytes());
     }
 
-    let first: [u8; 32] = Sha256::digest(input.as_slice()).into();
-    let mut hash = Zeroizing::new(first);
-    for _ in 1..iterations {
-        let next: [u8; 32] = Sha256::digest(*hash).into();
-        *hash = next;
+    let mut hash = Zeroizing::new([0u8; 32]);
+    let mut hasher = Sha256::new();
+    hasher.update(input.as_slice());
+    hash.copy_from_slice(&hasher.finalize_reset());
+    drop(input);
+
+    for _ in 1..iters {
+        hasher.update(*hash);
+        hash.copy_from_slice(&hasher.finalize_reset());
     }
     hash
 }
@@ -382,6 +386,18 @@ pub fn unlock<T: ScsiTransport>(
     match transport.scsi_write(&cdb, &payload) {
         Ok(()) => Ok(UnlockOutcome::Unlocked),
         Err(ProtocolError::ScsiCheckCondition { status, sense }) => {
+            // Do not misclassify device-not-ready (0x02), hardware error (0x04),
+            // or Unit Attention (0x06) as a wrong password.
+            let is_transport_or_hw = matches!(
+                sense,
+                Some(ScsiSense {
+                    sense_key: 0x02 | 0x04 | 0x06,
+                    ..
+                })
+            );
+            if is_transport_or_hw {
+                return Err(ProtocolError::ScsiCheckCondition { status, sense });
+            }
             // Diagnose whether the password was simply wrong or triggered the 5-attempt lockout.
             if let Ok(after) = get_encryption_status(transport) {
                 match after.security_status {

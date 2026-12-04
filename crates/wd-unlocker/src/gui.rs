@@ -66,6 +66,8 @@ struct DriveEntry {
     volume: Option<VolumeInfo>,
 }
 
+const PW_INPUT_ID_KEY: &str = "wd_unlocker_password_input";
+
 impl DriveEntry {
     fn is_locked(&self) -> bool {
         match &self.probe {
@@ -73,7 +75,7 @@ impl DriveEntry {
             DriveProbeState::SysfsFallback {
                 likely_unlocked, ..
             } => !*likely_unlocked,
-            DriveProbeState::NoSgDevice => !self.drive.has_partitions,
+            DriveProbeState::NoSgDevice => false,
         }
     }
 
@@ -485,14 +487,13 @@ impl WdUnlockerApp {
             });
         }
 
-        let initial_password = if matches!(
+        let mut initial_password = Zeroizing::new(String::with_capacity(256));
+        if matches!(
             opts.preview,
             Some(PreviewMode::LockedFilled | PreviewMode::LockedError)
         ) {
-            Zeroizing::new("preview-pass".to_string())
-        } else {
-            Zeroizing::new(String::new())
-        };
+            initial_password.push_str("preview-pass");
+        }
         let initial_banner = if opts.preview == Some(PreviewMode::LockedError) {
             Some((
                 StatusTone::Error,
@@ -536,6 +537,15 @@ impl WdUnlockerApp {
 
     fn selected_drive(&self) -> Option<&DriveEntry> {
         self.drives.get(self.selected_idx)
+    }
+
+    fn clear_password(&mut self, ctx: &egui::Context) {
+        self.password.zeroize();
+        self.show_password = false;
+        let pw_id = egui::Id::new(PW_INPUT_ID_KEY);
+        ctx.memory_mut(|m| {
+            m.data.remove::<egui::text_edit::TextEditState>(pw_id);
+        });
     }
 
     fn start_refresh(&mut self, ctx: &egui::Context, clear_banner: bool) {
@@ -584,7 +594,12 @@ impl WdUnlockerApp {
                         },
                         None => DriveProbeState::NoSgDevice,
                     };
-                    let volume = if drive.has_partitions {
+                    let is_hw_unlocked = matches!(
+                        &probe,
+                        DriveProbeState::Hardware(p)
+                            if matches!(p.status, SecurityStatus::Unlocked | SecurityStatus::NoLock)
+                    );
+                    let volume = if drive.has_partitions || is_hw_unlocked {
                         udisks::query_primary_volume(&drive.block_name)
                     } else {
                         None
@@ -769,21 +784,19 @@ impl WdUnlockerApp {
                             sel.is_unlocked(),
                             sel.is_blocked(),
                             sel.is_locked(),
-                            sel.drive.has_partitions && sel.volume.is_some(),
+                            sel.volume.is_some(),
                         )
                     });
                     match sel_state {
                         Some((true, _, _, has_ready_vol)) => {
-                            self.password.zeroize();
-                            self.show_password = false;
+                            self.clear_password(ctx);
                             if has_ready_vol {
                                 self.post_unlock_polls.clear();
                             }
                             self.hide_form_until_unlocked = false;
                         }
                         Some((_, true, _, _)) => {
-                            self.password.zeroize();
-                            self.show_password = false;
+                            self.clear_password(ctx);
                             self.hide_form_until_unlocked = false;
                         }
                         Some((_, _, true, _)) => {
@@ -791,10 +804,11 @@ impl WdUnlockerApp {
                                 self.focus_password_next_frame = true;
                             }
                         }
-                        Some(_) => {}
+                        Some(_) => {
+                            self.clear_password(ctx);
+                        }
                         None => {
-                            self.password.zeroize();
-                            self.show_password = false;
+                            self.clear_password(ctx);
                             self.post_unlock_polls.clear();
                             self.hide_form_until_unlocked = false;
                         }
@@ -817,8 +831,7 @@ impl WdUnlockerApp {
 
                     match result {
                         Ok(UnlockOutcome::Unlocked) => {
-                            self.password.zeroize();
-                            self.show_password = false;
+                            self.clear_password(ctx);
                             self.hide_form_until_unlocked = true;
                             if let Some(warn) = rescan_warning {
                                 self.status_banner = Some((
@@ -839,8 +852,7 @@ impl WdUnlockerApp {
                             self.start_refresh(ctx, false);
                         }
                         Ok(UnlockOutcome::AlreadyUnlocked) => {
-                            self.password.zeroize();
-                            self.show_password = false;
+                            self.clear_password(ctx);
                             self.status_banner = Some((
                                 StatusTone::Success,
                                 "Drive is already unlocked.".to_string(),
@@ -853,11 +865,14 @@ impl WdUnlockerApp {
                                     self.focus_password_next_frame = true;
                                     ("Incorrect password. Please try again.".to_string(), false)
                                 }
-                                ErrorKind::UnlockBlocked => (
-                                    "Too many failed attempts. Unplug and reconnect the drive."
-                                        .to_string(),
-                                    true,
-                                ),
+                                ErrorKind::UnlockBlocked => {
+                                    self.clear_password(ctx);
+                                    (
+                                        "Too many failed attempts. Unplug and reconnect the drive."
+                                            .to_string(),
+                                        true,
+                                    )
+                                }
                                 ErrorKind::PermissionDeniedOpen => (
                                     "Permission denied on /dev/sg*. Run ./install.sh once."
                                         .to_string(),
@@ -1798,6 +1813,7 @@ impl eframe::App for WdUnlockerApp {
 
                 // Multi-drive selector (only when >1 WD drive connected)
                 if self.drives.len() > 1 {
+                    let mut drive_changed = false;
                     let row_w = body_ui.available_width();
                     body_ui.allocate_ui_with_layout(
                         Vec2::new(row_w, 28.0),
@@ -1834,17 +1850,20 @@ impl eframe::App for WdUnlockerApp {
                                                 .selectable_value(&mut self.selected_idx, idx, label)
                                                 .changed()
                                             {
-                                                self.password.zeroize();
-                                                self.show_password = false;
-                                                self.status_banner = None;
-                                                self.hide_form_until_unlocked = false;
-                                                self.focus_password_next_frame = true;
+                                                drive_changed = true;
                                             }
                                         }
                                     });
                             });
                         },
                     );
+                    if drive_changed {
+                        self.clear_password(ctx);
+                        self.post_unlock_polls.clear();
+                        self.status_banner = None;
+                        self.hide_form_until_unlocked = false;
+                        self.focus_password_next_frame = true;
+                    }
                     body_ui.add_space(10.0);
                 }
 
@@ -2105,7 +2124,7 @@ impl eframe::App for WdUnlockerApp {
                         );
                         body_ui.add_space(6.0);
 
-                        let input_id = body_ui.id().with("wd_pw_input");
+                        let input_id = egui::Id::new(PW_INPUT_ID_KEY);
                         let has_focus = ctx.memory(|m| m.has_focus(input_id));
                         let border_color = if has_focus {
                             palette.input_focus
@@ -2187,7 +2206,7 @@ impl eframe::App for WdUnlockerApp {
                         }
                     }
                     Some(entry) if entry.is_unlocked() => {
-                        if entry.drive.has_partitions {
+                        if entry.drive.has_partitions || entry.volume.is_some() {
                             let vol_desc = match entry.volume.as_ref().and_then(|v| v.label.as_deref()) {
                                 Some(lbl) => format!(
                                     "Volume \"{lbl}\" is ready to browse. Hardware encryption re-locks automatically when ejected or disconnected."
@@ -2332,7 +2351,49 @@ impl eframe::App for WdUnlockerApp {
                             trigger_refresh = true;
                         }
                     }
-                    Some(_) => {}
+                    Some(entry) => {
+                        if !self.hide_form_until_unlocked {
+                            let (title, detail) = match &entry.probe {
+                                DriveProbeState::NoSgDevice => (
+                                    "SCSI Generic Driver Unavailable",
+                                    "No /dev/sg* node was found for this drive. Ensure the Linux 'sg' kernel driver is loaded (sudo modprobe sg) and click Refresh.",
+                                ),
+                                _ => (
+                                    "Unsupported Drive Security State",
+                                    "This drive reported an unexpected hardware security state. Reconnect the drive and click Refresh.",
+                                ),
+                            };
+                            paint_accent_card(&mut body_ui, palette.info, &palette, |ui| {
+                                let row_w = ui.available_width();
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(row_w, 20.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 7.0;
+                                        paint_status_icon(ui, StatusIcon::Info, palette.info);
+                                        ui.label(
+                                            RichText::new(title)
+                                                .font(bold_font(13.5))
+                                                .color(palette.text_primary),
+                                        );
+                                    },
+                                );
+                                ui.add_space(5.0);
+                                ui.label(
+                                    RichText::new(detail)
+                                        .font(regular_font(12.2))
+                                        .color(palette.text_secondary),
+                                );
+                            });
+                            body_ui.add_space(14.0);
+                            let full_w = body_ui.available_width();
+                            if secondary_button(&mut body_ui, "Refresh", !self.busy, full_w, &palette)
+                                .clicked()
+                            {
+                                trigger_refresh = true;
+                            }
+                        }
+                    }
                     None => {
                         paint_accent_card(&mut body_ui, palette.wd_blue, &palette, |ui| {
                             ui.label(

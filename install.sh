@@ -72,6 +72,7 @@ sudo install -D -m 0644 -o root -g root \
     /etc/udev/rules.d/70-wd-unlocker.rules
 sudo udevadm control --reload-rules
 sudo udevadm trigger --subsystem-match=scsi_generic
+sudo udevadm settle
 
 echo "[4/4] Creating desktop application entry..."
 DESKTOP_FILE="$HOME/.local/share/applications/wd-unlocker.desktop"

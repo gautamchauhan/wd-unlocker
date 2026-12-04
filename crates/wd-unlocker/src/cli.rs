@@ -1,17 +1,43 @@
 use std::fs::{self, OpenOptions};
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use serde::Serialize;
 use wd_core::detect::{detect_wd_drives, DetectedDrive};
 use wd_core::format_size;
 use wd_core::ipc::{probe_drive, unlock_drive, ErrorKind, HelperError, ProbeResult};
 use wd_core::protocol::{SecurityStatus, UnlockOutcome};
-use zeroize::Zeroizing;
+use wd_core::sg::validate_sg_path;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::udisks;
+
+const MAX_PASSWORD_STDIN_BYTES: usize = 16 * 1024;
+
+// Async-signal-safe storage for restoring terminal ECHO if Ctrl+C (SIGINT) or SIGTERM
+// interrupts interactive password entry.
+static ECHO_SAVED_ACTIVE: AtomicBool = AtomicBool::new(false);
+static ECHO_SAVED_FD: AtomicI32 = AtomicI32::new(-1);
+static mut ECHO_SAVED_TERMIOS: libc::termios = unsafe { std::mem::zeroed() };
+
+extern "C" fn restore_echo_signal_handler(sig: libc::c_int) {
+    if ECHO_SAVED_ACTIVE.swap(false, Ordering::SeqCst) {
+        let fd = ECHO_SAVED_FD.load(Ordering::SeqCst);
+        if fd >= 0 {
+            unsafe {
+                let ptr = std::ptr::addr_of!(ECHO_SAVED_TERMIOS);
+                libc::tcsetattr(fd, libc::TCSANOW, ptr);
+            }
+        }
+    }
+    unsafe {
+        libc::signal(sig, libc::SIG_DFL);
+        libc::raise(sig);
+    }
+}
 
 struct TargetDevice {
     sg_device: String,
@@ -287,10 +313,10 @@ fn cmd_unlock(args: &[String]) -> ExitCode {
         }
     };
 
-    // Show password hint if available before prompting interactively.
+    // Fail fast on setup/device errors before prompting interactively, and show hint if locked.
     if !password_stdin {
-        if let Ok(probe) = probe_drive(&target.sg_device) {
-            match probe.status {
+        match probe_drive(&target.sg_device) {
+            Ok(probe) => match probe.status {
                 SecurityStatus::Unlocked | SecurityStatus::NoLock => {
                     println!(
                         "Device {} is already unlocked ({}).",
@@ -310,7 +336,21 @@ fn cmd_unlock(args: &[String]) -> ExitCode {
                         println!("Password hint: {hint}");
                     }
                 }
+            },
+            Err(err)
+                if matches!(
+                    err.kind,
+                    ErrorKind::PermissionDeniedOpen
+                        | ErrorKind::PermissionDeniedRawIo
+                        | ErrorKind::HelperNotFound
+                        | ErrorKind::DeviceNotFound
+                        | ErrorKind::InvalidDevice
+                ) =>
+            {
+                print_helper_error(&err);
+                return ExitCode::FAILURE;
             }
+            Err(_) => {}
         }
     }
 
@@ -426,25 +466,27 @@ fn rescan_if_needed(block_name: Option<&str>, just_unlocked: bool) {
         udisks::rescan_block_device(blk)
     };
     if let Err(err) = res {
+        eprintln!("Warning: Device is unlocked, but automatic partition rescan failed ({err}).");
         eprintln!(
-            "Warning: Device is unlocked, but automatic partition rescan failed ({err})."
+            "         Run `wd-unlocker rescan` or `sudo partprobe /dev/{blk}` if partitions do not appear."
         );
-        eprintln!("         Run `wd-unlocker rescan` or `sudo partprobe /dev/{blk}` if partitions do not appear.");
     }
 }
 
 fn resolve_target(device_arg: Option<&str>, prefer_locked: bool) -> Result<TargetDevice, String> {
     if let Some(dev) = device_arg {
-        if let Some(sg_name) = dev.strip_prefix("/dev/") {
-            if sg_name.starts_with("sg") {
-                let block_name = find_block_for_sg(sg_name);
-                return Ok(TargetDevice {
-                    sg_device: dev.to_string(),
-                    block_name,
-                });
-            }
+        if dev.starts_with("/dev/sg") {
+            let (sg_name, _) = validate_sg_path(dev).map_err(|e| e.to_string())?;
+            let block_name = find_block_for_sg(&sg_name);
+            return Ok(TargetDevice {
+                sg_device: dev.to_string(),
+                block_name,
+            });
+        }
+        if let Some(block_name) = dev.strip_prefix("/dev/") {
+            udisks::validate_block_name(block_name)?;
             let sg_dir = Path::new("/sys/block")
-                .join(sg_name)
+                .join(block_name)
                 .join("device")
                 .join("scsi_generic");
             if let Ok(entries) = fs::read_dir(&sg_dir) {
@@ -457,7 +499,7 @@ fn resolve_target(device_arg: Option<&str>, prefer_locked: bool) -> Result<Targe
                 if let Some(sg) = names.into_iter().next() {
                     return Ok(TargetDevice {
                         sg_device: format!("/dev/{sg}"),
-                        block_name: Some(sg_name.to_string()),
+                        block_name: Some(block_name.to_string()),
                     });
                 }
             }
@@ -523,11 +565,58 @@ fn drive_target(drive: &DetectedDrive) -> Result<TargetDevice, String> {
     })
 }
 
+fn read_line_zeroized<R: Read>(reader: &mut R) -> io::Result<Zeroizing<String>> {
+    let mut bytes = Zeroizing::new(Vec::with_capacity(256));
+    let mut b = [0u8; 1];
+    loop {
+        match reader.read(&mut b) {
+            Ok(0) => break,
+            Ok(_) => {
+                if b[0] == b'\n' {
+                    break;
+                }
+                if bytes.len() >= MAX_PASSWORD_STDIN_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "password exceeds maximum allowed length",
+                    ));
+                }
+                bytes.push(b[0]);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    if bytes.ends_with(b"\r") {
+        bytes.pop();
+    }
+    let s = String::from_utf8(std::mem::take(&mut *bytes)).map_err(|e| {
+        let mut bad = e.into_bytes();
+        bad.zeroize();
+        io::Error::new(io::ErrorKind::InvalidData, "password is not valid UTF-8")
+    })?;
+    Ok(Zeroizing::new(s))
+}
+
 fn read_password_from_stdin() -> io::Result<Zeroizing<String>> {
-    let mut buf = Zeroizing::new(String::new());
-    io::stdin().lock().read_to_string(&mut buf)?;
-    strip_trailing_newline(&mut buf);
-    Ok(buf)
+    let mut raw = Zeroizing::new(Vec::with_capacity(256));
+    io::stdin()
+        .lock()
+        .take((MAX_PASSWORD_STDIN_BYTES + 1) as u64)
+        .read_to_end(&mut raw)?;
+    if raw.len() > MAX_PASSWORD_STDIN_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "password input exceeds maximum allowed size",
+        ));
+    }
+    let mut s = Zeroizing::new(String::from_utf8(std::mem::take(&mut *raw)).map_err(|e| {
+        let mut bad = e.into_bytes();
+        bad.zeroize();
+        io::Error::new(io::ErrorKind::InvalidData, "password is not valid UTF-8")
+    })?);
+    strip_trailing_newline(&mut s);
+    Ok(s)
 }
 
 fn strip_trailing_newline(s: &mut Zeroizing<String>) {
@@ -542,12 +631,18 @@ fn strip_trailing_newline(s: &mut Zeroizing<String>) {
 struct EchoGuard {
     fd: libc::c_int,
     original: libc::termios,
+    prev_sigint: libc::sighandler_t,
+    prev_sigterm: libc::sighandler_t,
 }
 
 impl Drop for EchoGuard {
     fn drop(&mut self) {
+        ECHO_SAVED_ACTIVE.store(false, Ordering::SeqCst);
+        ECHO_SAVED_FD.store(-1, Ordering::SeqCst);
         unsafe {
             libc::tcsetattr(self.fd, libc::TCSANOW, &self.original);
+            libc::signal(libc::SIGINT, self.prev_sigint);
+            libc::signal(libc::SIGTERM, self.prev_sigterm);
         }
     }
 }
@@ -563,28 +658,41 @@ fn prompt_password_hidden(prompt: &str) -> io::Result<Zeroizing<String>> {
         if unsafe { libc::tcgetattr(fd, &mut term) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        let guard = EchoGuard { fd, original: term };
+
+        // Save termios for async-signal-safe restore on SIGINT/SIGTERM (Ctrl+C).
+        unsafe {
+            ECHO_SAVED_TERMIOS = term;
+        }
+        ECHO_SAVED_FD.store(fd, Ordering::SeqCst);
+        ECHO_SAVED_ACTIVE.store(true, Ordering::SeqCst);
+
+        let handler = restore_echo_signal_handler as *const () as libc::sighandler_t;
+        let prev_sigint = unsafe { libc::signal(libc::SIGINT, handler) };
+        let prev_sigterm = unsafe { libc::signal(libc::SIGTERM, handler) };
+
+        let guard = EchoGuard {
+            fd,
+            original: term,
+            prev_sigint,
+            prev_sigterm,
+        };
+
         term.c_lflag &= !libc::ECHO;
         if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &term) } != 0 {
             return Err(io::Error::last_os_error());
         }
 
-        let mut reader = io::BufReader::new(tty.try_clone()?);
-        let mut pw = Zeroizing::new(String::new());
-        let read_res = reader.read_line(&mut pw);
+        let pw_res = read_line_zeroized(tty);
         drop(guard);
         let _ = tty.write_all(b"\n");
         let _ = tty.flush();
-        read_res?;
-        strip_trailing_newline(&mut pw);
-        return Ok(pw);
+        return pw_res;
     }
 
-    // Fallback if /dev/tty is unavailable (e.g. piped stdin without --password-stdin).
-    let mut pw = Zeroizing::new(String::new());
-    io::stdin().lock().read_line(&mut pw)?;
-    strip_trailing_newline(&mut pw);
-    Ok(pw)
+    // Fallback if /dev/tty is unavailable.
+    let stdin = io::stdin();
+    let mut locked = stdin.lock();
+    read_line_zeroized(&mut locked)
 }
 
 fn print_helper_error(err: &HelperError) {

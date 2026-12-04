@@ -9,6 +9,12 @@ echo "WD Unlocker Uninstall Script"
 echo "======================================"
 echo ""
 
+if [ "${EUID}" -eq 0 ]; then
+    echo "Error: Please run ./uninstall.sh as your normal user (not with sudo)."
+    echo "The script removes your desktop entry and invokes sudo only for system files."
+    exit 1
+fi
+
 DESKTOP_FILE="$HOME/.local/share/applications/wd-unlocker.desktop"
 if [ -f "$DESKTOP_FILE" ]; then
     echo "Removing desktop entry..."
@@ -35,6 +41,7 @@ if [ "$NEEDS_SUDO" -eq 1 ]; then
         sudo rm -f "$UDEV_RULE"
         sudo udevadm control --reload-rules
         sudo udevadm trigger --subsystem-match=scsi_generic
+        sudo udevadm settle
     fi
 fi
 

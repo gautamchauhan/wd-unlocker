@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use wd_core::ipc::{ErrorKind, HelperError, HelperRequest, HelperResponse, ProbeResult};
 use wd_core::protocol;
 use wd_core::sg::SgDevice;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 const MAX_STDIN_BYTES: usize = 16 * 1024;
 
@@ -53,12 +53,16 @@ fn read_request_from_stdin() -> Result<HelperRequest, HelperError> {
         });
     }
 
-    let text = Zeroizing::new(String::from_utf8(std::mem::take(&mut *raw)).map_err(|_| {
-        HelperError {
-            kind: ErrorKind::HelperFailed,
-            message: "request on stdin is not valid UTF-8".to_string(),
-        }
-    })?);
+    let text = Zeroizing::new(
+        String::from_utf8(std::mem::take(&mut *raw)).map_err(|e| {
+            let mut bad_bytes = e.into_bytes();
+            bad_bytes.zeroize();
+            HelperError {
+                kind: ErrorKind::HelperFailed,
+                message: "request on stdin is not valid UTF-8".to_string(),
+            }
+        })?,
+    );
 
     serde_json::from_str::<HelperRequest>(text.trim()).map_err(|e| HelperError {
         kind: ErrorKind::HelperFailed,
@@ -76,8 +80,16 @@ fn main() -> ExitCode {
     match serde_json::to_string(&response) {
         Ok(line) => println!("{line}"),
         Err(e) => {
+            let fallback = HelperResponse::Error(HelperError {
+                kind: ErrorKind::HelperFailed,
+                message: format!("serialization error: {e}"),
+            });
             println!(
-                r#"{{"error":{{"kind":"helper_failed","message":"serialization error: {e}"}}}}"#
+                "{}",
+                serde_json::to_string(&fallback).unwrap_or_else(|_| {
+                    r#"{"error":{"kind":"helper_failed","message":"serialization error"}}"#
+                        .to_string()
+                })
             );
             return ExitCode::FAILURE;
         }

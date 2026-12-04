@@ -50,11 +50,15 @@ fn parse_gui_options(args: &[String]) -> Result<GuiOptions, String> {
                 }
                 opts.screenshot_path = Some(PathBuf::from(&args[i]));
             }
+            "-h" | "--help" => {
+                print_usage();
+                std::process::exit(0);
+            }
             "--preview" => {
                 i += 1;
                 if i >= args.len() {
                     return Err(
-                        "--preview requires a state: locked, unlocked, blocked, or empty"
+                        "--preview requires a state: locked, locked-filled, locked-error, unlocked, blocked, or empty"
                             .to_string(),
                     );
                 }

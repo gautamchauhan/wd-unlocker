@@ -49,21 +49,30 @@ pub fn rescan_block_device(block_name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Return partition names (e.g. `sda1`, `sda2`, `sda10`) sorted numerically by partition number.
 pub fn find_partition_names(block_name: &str) -> Vec<String> {
+    if validate_block_name(block_name).is_err() {
+        return Vec::new();
+    }
     let block_dir = Path::new("/sys/block").join(block_name);
     let Ok(entries) = fs::read_dir(block_dir) else {
         return Vec::new();
     };
-    let mut parts: Vec<String> = entries
+    let mut parts: Vec<(u32, String)> = entries
         .flatten()
         .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|name| {
-            name.strip_prefix(block_name)
-                .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+        .filter_map(|name| {
+            let suffix = name.strip_prefix(block_name)?;
+            if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
+                let num = suffix.parse::<u32>().ok()?;
+                Some((num, name))
+            } else {
+                None
+            }
         })
         .collect();
-    parts.sort();
-    parts
+    parts.sort_by_key(|(num, _)| *num);
+    parts.into_iter().map(|(_, name)| name).collect()
 }
 
 pub fn has_sysfs_partitions(block_name: &str) -> bool {
@@ -138,31 +147,36 @@ fn unescape_mount_path(raw: &str) -> String {
         .replace("\\134", "\\")
 }
 
-/// Query UDisks2 for the primary partition's volume label, filesystem type, and mount point.
-pub fn query_primary_volume(block_name: &str) -> Option<VolumeInfo> {
-    validate_block_name(block_name).ok()?;
-    let parts = find_partition_names(block_name);
-    let target_name = parts
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| block_name.to_string());
+fn query_single_volume(conn: &Connection, target_name: &str) -> Option<(VolumeInfo, bool)> {
+    let object_path = udisks_block_object_path(target_name).ok()?;
 
-    let object_path = udisks_block_object_path(&target_name).ok()?;
-    let conn = Connection::system().ok()?;
+    let id_usage =
+        dbus_get_property(conn, &object_path, "org.freedesktop.UDisks2.Block", "IdUsage")
+            .and_then(|v| String::try_from(v).ok())
+            .unwrap_or_default();
 
-    let label = dbus_get_property(&conn, &object_path, "org.freedesktop.UDisks2.Block", "IdLabel")
+    let label = dbus_get_property(conn, &object_path, "org.freedesktop.UDisks2.Block", "IdLabel")
         .and_then(|v| String::try_from(v).ok())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
     let fs_type =
-        dbus_get_property(&conn, &object_path, "org.freedesktop.UDisks2.Block", "IdType")
+        dbus_get_property(conn, &object_path, "org.freedesktop.UDisks2.Block", "IdType")
             .and_then(|v| String::try_from(v).ok())
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
+    let hint_ignore = dbus_get_property(
+        conn,
+        &object_path,
+        "org.freedesktop.UDisks2.Block",
+        "HintIgnore",
+    )
+    .and_then(|v| bool::try_from(v).ok())
+    .unwrap_or(false);
+
     let mut mount_point = dbus_get_property(
-        &conn,
+        conn,
         &object_path,
         "org.freedesktop.UDisks2.Filesystem",
         "MountPoints",
@@ -183,55 +197,110 @@ pub fn query_primary_volume(block_name: &str) -> Option<VolumeInfo> {
         mount_point = find_mount_in_proc(&format!("/dev/{target_name}"));
     }
 
-    // If querying whole disk and it has neither filesystem nor label, nothing to report.
-    if target_name == block_name && label.is_none() && fs_type.is_none() && mount_point.is_none() {
+    let is_filesystem = id_usage == "filesystem" || fs_type.is_some() || mount_point.is_some();
+    if !is_filesystem {
         return None;
     }
 
-    Some(VolumeInfo {
-        part_name: target_name,
-        label,
-        fs_type,
-        mount_point,
-    })
+    let is_efi = label
+        .as_deref()
+        .is_some_and(|l| l.eq_ignore_ascii_case("EFI"));
+    let preferred = !hint_ignore && !is_efi;
+
+    Some((
+        VolumeInfo {
+            part_name: target_name.to_string(),
+            label,
+            fs_type,
+            mount_point,
+        },
+        preferred,
+    ))
+}
+
+/// Query UDisks2 for the primary data volume on `block_name` (skipping GPT MSR/EFI
+/// partitions when a real data filesystem partition exists, and supporting whole-disk
+/// filesystems when no partition table is present).
+pub fn query_primary_volume(block_name: &str) -> Option<VolumeInfo> {
+    validate_block_name(block_name).ok()?;
+    let conn = Connection::system().ok()?;
+
+    let parts = find_partition_names(block_name);
+    let candidates: Vec<String> = if parts.is_empty() {
+        vec![block_name.to_string()]
+    } else {
+        parts
+    };
+
+    let mut fallback: Option<VolumeInfo> = None;
+    let mut first_preferred: Option<VolumeInfo> = None;
+
+    for cand in &candidates {
+        if let Some((vol, preferred)) = query_single_volume(&conn, cand) {
+            // Immediately prefer an already-mounted non-EFI volume.
+            if preferred && vol.mount_point.is_some() {
+                return Some(vol);
+            }
+            if preferred && first_preferred.is_none() {
+                first_preferred = Some(vol);
+            } else if fallback.is_none() {
+                fallback = Some(vol);
+            }
+        }
+    }
+
+    first_preferred.or(fallback)
 }
 
 /// Mount `part_name` via UDisks2 (non-root for removable USB drives) if not already
 /// mounted, returning its mount path.
 pub fn mount_and_get_path(part_name: &str) -> Result<String, String> {
     validate_block_name(part_name)?;
-    if let Some(existing) = find_mount_in_proc(&format!("/dev/{part_name}")) {
+    let dev_path = format!("/dev/{part_name}");
+    if let Some(existing) = find_mount_in_proc(&dev_path) {
         return Ok(existing);
     }
 
     let object_path = udisks_block_object_path(part_name)?;
     let conn = Connection::system().map_err(|e| format!("D-Bus system bus error: {e}"))?;
     let options: HashMap<&str, Value<'_>> = HashMap::new();
-    let reply = conn
-        .call_method(
-            Some("org.freedesktop.UDisks2"),
-            object_path.as_str(),
-            Some("org.freedesktop.UDisks2.Filesystem"),
-            "Mount",
-            &(options,),
-        )
-        .map_err(|e| format!("UDisks2 Filesystem.Mount failed for /dev/{part_name}: {e}"))?;
-
-    reply
-        .body()
-        .deserialize::<String>()
-        .map_err(|e| format!("unexpected UDisks2 Mount response: {e}"))
+    match conn.call_method(
+        Some("org.freedesktop.UDisks2"),
+        object_path.as_str(),
+        Some("org.freedesktop.UDisks2.Filesystem"),
+        "Mount",
+        &(options,),
+    ) {
+        Ok(reply) => reply
+            .body()
+            .deserialize::<String>()
+            .map_err(|e| format!("unexpected UDisks2 Mount response: {e}")),
+        Err(err) => {
+            // Handle race where the desktop environment automounted the partition concurrently.
+            if let Some(existing) = find_mount_in_proc(&dev_path) {
+                return Ok(existing);
+            }
+            Err(format!(
+                "UDisks2 Filesystem.Mount failed for /dev/{part_name}: {err}"
+            ))
+        }
+    }
 }
 
 pub fn open_in_files(mount_path: &str) -> Result<(), String> {
-    Command::new("xdg-open")
+    let mut child = Command::new("xdg-open")
         .arg(mount_path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("failed to launch file manager via xdg-open: {e}"))
+        .map_err(|e| format!("failed to launch file manager via xdg-open: {e}"))?;
+
+    // Reap xdg-open in a detached thread so it does not linger as a zombie.
+    thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 #[cfg(test)]

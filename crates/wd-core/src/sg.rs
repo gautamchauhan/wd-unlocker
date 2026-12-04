@@ -18,6 +18,7 @@ pub const SCSI_CHECK_CONDITION: u8 = 0x02;
 pub const DRIVER_SENSE: u16 = 0x08;
 pub const SG_MAJOR: u32 = 21;
 pub const DEFAULT_TIMEOUT_MS: c_uint = 10_000;
+const MAX_UA_RETRIES: usize = 3;
 
 /// Matches `struct sg_io_hdr` in `/usr/include/scsi/sg.h`.
 #[repr(C)]
@@ -46,8 +47,8 @@ pub struct SgIoHdr {
     pub info: c_uint,
 }
 
-/// Validate that a device path strictly matches `/dev/sg<digits>` and return the `sgN` name.
-pub fn validate_sg_path(path: &str) -> Result<String, ProtocolError> {
+/// Validate that a device path strictly matches `/dev/sg<digits>` and return `(sg_name, minor)`.
+pub fn validate_sg_path(path: &str) -> Result<(String, u32), ProtocolError> {
     let Some(suffix) = path.strip_prefix("/dev/sg") else {
         return Err(ProtocolError::InvalidDevice(format!(
             "expected /dev/sg<N>, got '{path}'"
@@ -58,59 +59,69 @@ pub fn validate_sg_path(path: &str) -> Result<String, ProtocolError> {
             "expected /dev/sg<N>, got '{path}'"
         )));
     }
-    Ok(format!("sg{suffix}"))
+    let minor = suffix
+        .parse::<u32>()
+        .map_err(|_| ProtocolError::InvalidDevice(format!("invalid sg minor in '{path}'")))?;
+    Ok((format!("sg{suffix}"), minor))
 }
 
-/// Validate via sysfs that `sg_name` belongs to a Western Digital SCSI direct-access disk.
+fn validate_wd_device_dir(device_dir: &Path, label: &str) -> Result<(), ProtocolError> {
+    if !device_dir.exists() {
+        return Err(ProtocolError::DeviceNotFound(label.to_string()));
+    }
+
+    let scsi_type = fs::read_to_string(device_dir.join("type"))
+        .map_err(|_| ProtocolError::InvalidDevice(format!("{label}: missing SCSI type")))?;
+    if scsi_type.trim() != "0" {
+        return Err(ProtocolError::InvalidDevice(format!(
+            "{label}: not a SCSI disk (type={})",
+            scsi_type.trim()
+        )));
+    }
+
+    let vendor = fs::read_to_string(device_dir.join("vendor"))
+        .map_err(|_| ProtocolError::InvalidDevice(format!("{label}: missing SCSI vendor")))?;
+    if vendor.trim() != "WD" {
+        return Err(ProtocolError::InvalidDevice(format!(
+            "{label}: vendor '{}' is not WD",
+            vendor.trim()
+        )));
+    }
+
+    // Fail closed: require an ancestor USB device with Western Digital vendor ID 1058,
+    // because WD's vendor-specific unlock opcodes (0xC0/0xC1/0xD8) are USB-bridge specific.
+    let canon = fs::canonicalize(device_dir).map_err(|_| {
+        ProtocolError::InvalidDevice(format!("{label}: could not resolve sysfs device path"))
+    })?;
+    let mut cur = canon.as_path();
+    while let Some(parent) = cur.parent() {
+        let vid_path = parent.join("idVendor");
+        if vid_path.exists() {
+            let vid = fs::read_to_string(&vid_path).unwrap_or_default();
+            if vid.trim().eq_ignore_ascii_case("1058") {
+                return Ok(());
+            }
+            return Err(ProtocolError::InvalidDevice(format!(
+                "{label}: USB vendor '{}' is not Western Digital (1058)",
+                vid.trim()
+            )));
+        }
+        cur = parent;
+    }
+
+    Err(ProtocolError::InvalidDevice(format!(
+        "{label}: not a Western Digital USB device (missing idVendor 1058)"
+    )))
+}
+
+/// Validate via sysfs that `sg_name` belongs to a Western Digital USB SCSI direct-access disk.
 pub fn validate_wd_sg_sysfs(sys_root: &Path, sg_name: &str) -> Result<(), ProtocolError> {
     let device_dir = sys_root
         .join("class")
         .join("scsi_generic")
         .join(sg_name)
         .join("device");
-
-    if !device_dir.exists() {
-        return Err(ProtocolError::DeviceNotFound(format!("/dev/{sg_name}")));
-    }
-
-    let scsi_type = fs::read_to_string(device_dir.join("type"))
-        .map_err(|_| ProtocolError::InvalidDevice(format!("/dev/{sg_name}: missing SCSI type")))?;
-    if scsi_type.trim() != "0" {
-        return Err(ProtocolError::InvalidDevice(format!(
-            "/dev/{sg_name}: not a SCSI disk (type={})",
-            scsi_type.trim()
-        )));
-    }
-
-    let vendor = fs::read_to_string(device_dir.join("vendor"))
-        .map_err(|_| ProtocolError::InvalidDevice(format!("/dev/{sg_name}: missing SCSI vendor")))?;
-    if vendor.trim() != "WD" {
-        return Err(ProtocolError::InvalidDevice(format!(
-            "/dev/{sg_name}: vendor '{}' is not WD",
-            vendor.trim()
-        )));
-    }
-
-    // If the device is USB-attached, also confirm USB vendor ID 1058 (Western Digital).
-    if let Ok(canon) = fs::canonicalize(&device_dir) {
-        let mut cur = canon.as_path();
-        while let Some(parent) = cur.parent() {
-            let vid_path = parent.join("idVendor");
-            if vid_path.exists() {
-                let vid = fs::read_to_string(&vid_path).unwrap_or_default();
-                if !vid.trim().eq_ignore_ascii_case("1058") {
-                    return Err(ProtocolError::InvalidDevice(format!(
-                        "/dev/{sg_name}: USB vendor '{}' is not Western Digital (1058)",
-                        vid.trim()
-                    )));
-                }
-                break;
-            }
-            cur = parent;
-        }
-    }
-
-    Ok(())
+    validate_wd_device_dir(&device_dir, &format!("/dev/{sg_name}"))
 }
 
 pub fn parse_sense(buf: &[u8]) -> Option<ScsiSense> {
@@ -119,11 +130,16 @@ pub fn parse_sense(buf: &[u8]) -> Option<ScsiSense> {
     }
     let resp_code = buf[0] & 0x7F;
     match resp_code {
-        // Fixed format sense data
+        // Fixed format sense data (full >= 14 bytes or truncated >= 3 bytes)
         0x70 | 0x71 if buf.len() >= 14 => Some(ScsiSense {
             sense_key: buf[2] & 0x0F,
             asc: buf[12],
             ascq: buf[13],
+        }),
+        0x70 | 0x71 if buf.len() >= 3 => Some(ScsiSense {
+            sense_key: buf[2] & 0x0F,
+            asc: 0,
+            ascq: 0,
         }),
         // Descriptor format sense data
         0x72 | 0x73 if buf.len() >= 4 => Some(ScsiSense {
@@ -142,7 +158,8 @@ pub struct SgDevice {
 
 impl SgDevice {
     pub fn open_wd_sg(path: &str) -> Result<Self, ProtocolError> {
-        let sg_name = validate_sg_path(path)?;
+        let (sg_name, expected_minor) = validate_sg_path(path)?;
+        // Pre-open check rejects non-WD devices before calling open().
         validate_wd_sg_sysfs(Path::new("/sys"), &sg_name)?;
 
         let file = OpenOptions::new()
@@ -156,7 +173,9 @@ impl SgDevice {
                 _ => ProtocolError::Io(e),
             })?;
 
-        // Verify the opened fd is a character device with Linux SCSI generic major number 21.
+        // Verify the opened fd is a character device with Linux SCSI generic major 21
+        // and the exact expected minor number, then re-verify sysfs via /sys/dev/char/21:<minor>
+        // to close any hotplug/symlink TOCTOU window.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         let rc = unsafe { libc::fstat(file.as_raw_fd(), &mut st) };
         if rc != 0 {
@@ -164,11 +183,19 @@ impl SgDevice {
         }
         let is_chr = (st.st_mode & libc::S_IFMT) == libc::S_IFCHR;
         let major = libc::major(st.st_rdev);
-        if !is_chr || major != SG_MAJOR {
+        let minor = libc::minor(st.st_rdev);
+        if !is_chr || major != SG_MAJOR || minor != expected_minor {
             return Err(ProtocolError::InvalidDevice(format!(
-                "{path}: not a SCSI generic char device (major={major})"
+                "{path}: unexpected char device identity (major={major}, minor={minor}, expected {SG_MAJOR}:{expected_minor})"
             )));
         }
+
+        let fd_sysfs_dir = Path::new("/sys")
+            .join("dev")
+            .join("char")
+            .join(format!("{SG_MAJOR}:{minor}"))
+            .join("device");
+        validate_wd_device_dir(&fd_sysfs_dir, path)?;
 
         Ok(Self {
             file,
@@ -183,6 +210,16 @@ impl SgDevice {
         data_ptr: *mut c_void,
         data_len: usize,
     ) -> Result<usize, ProtocolError> {
+        if cdb.is_empty() || cdb.len() > 16 {
+            return Err(ProtocolError::InvalidResponse(format!(
+                "invalid SCSI CDB length {}",
+                cdb.len()
+            )));
+        }
+        let dxfer_len = c_uint::try_from(data_len).map_err(|_| {
+            ProtocolError::InvalidResponse(format!("SCSI transfer length too large: {data_len}"))
+        })?;
+
         let mut sense_buf = [0u8; 32];
         let mut hdr = SgIoHdr {
             interface_id: b'S' as c_int,
@@ -190,7 +227,7 @@ impl SgDevice {
             cmd_len: cdb.len() as c_uchar,
             mx_sb_len: sense_buf.len() as c_uchar,
             iovec_count: 0,
-            dxfer_len: data_len as c_uint,
+            dxfer_len,
             dxferp: data_ptr,
             cmdp: cdb.as_ptr(),
             sbp: sense_buf.as_mut_ptr(),
@@ -228,7 +265,9 @@ impl SgDevice {
             && hdr.driver_status == 0;
 
         if !ok {
-            if hdr.status == SCSI_CHECK_CONDITION || (hdr.driver_status & DRIVER_SENSE) != 0 {
+            if hdr.host_status == 0
+                && (hdr.status == SCSI_CHECK_CONDITION || (hdr.driver_status & DRIVER_SENSE) != 0)
+            {
                 let written = (hdr.sb_len_wr as usize).min(sense_buf.len());
                 let sense = parse_sense(&sense_buf[..written]);
                 return Err(ProtocolError::ScsiCheckCondition {
@@ -254,16 +293,19 @@ impl SgDevice {
         data_ptr: *mut c_void,
         data_len: usize,
     ) -> Result<usize, ProtocolError> {
-        match self.execute_once(direction, cdb, data_ptr, data_len) {
-            Err(ProtocolError::ScsiCheckCondition {
-                sense: Some(ScsiSense { sense_key: 0x06, .. }),
-                ..
-            }) => {
-                // Unit Attention (0x06) means the command was not executed; retry once.
-                self.execute_once(direction, cdb, data_ptr, data_len)
+        for attempt in 0..=MAX_UA_RETRIES {
+            match self.execute_once(direction, cdb, data_ptr, data_len) {
+                Err(ProtocolError::ScsiCheckCondition {
+                    sense: Some(ScsiSense { sense_key: 0x06, .. }),
+                    ..
+                }) if attempt < MAX_UA_RETRIES => {
+                    // Unit Attention (0x06) means the command was not executed; retry.
+                    continue;
+                }
+                other => return other,
             }
-            other => other,
         }
+        unreachable!("loop always returns on attempt == MAX_UA_RETRIES")
     }
 }
 
@@ -300,8 +342,11 @@ mod tests {
 
     #[test]
     fn validate_sg_path_accepts_and_rejects() {
-        assert_eq!(validate_sg_path("/dev/sg0").unwrap(), "sg0");
-        assert_eq!(validate_sg_path("/dev/sg12").unwrap(), "sg12");
+        assert_eq!(validate_sg_path("/dev/sg0").unwrap(), ("sg0".to_string(), 0));
+        assert_eq!(
+            validate_sg_path("/dev/sg12").unwrap(),
+            ("sg12".to_string(), 12)
+        );
 
         for bad in [
             "",
@@ -321,7 +366,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_sense_fixed_and_descriptor_formats() {
+    fn parse_sense_fixed_short_and_descriptor_formats() {
         let mut fixed = [0u8; 18];
         fixed[0] = 0x70;
         fixed[2] = 0x05;
@@ -333,6 +378,16 @@ mod tests {
                 sense_key: 0x05,
                 asc: 0x26,
                 ascq: 0x02,
+            })
+        );
+
+        let short_fixed = [0x70, 0x00, 0x06];
+        assert_eq!(
+            parse_sense(&short_fixed),
+            Some(ScsiSense {
+                sense_key: 0x06,
+                asc: 0,
+                ascq: 0,
             })
         );
 
@@ -348,5 +403,40 @@ mod tests {
 
         assert_eq!(parse_sense(&[]), None);
         assert_eq!(parse_sense(&[0x70, 0x00]), None);
+    }
+
+    #[test]
+    fn validate_wd_sg_sysfs_fails_closed_without_usb_vid_1058() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "wd_sg_sysfs_{}_{nanos}",
+            std::process::id()
+        ));
+        let dev = root.join("class/scsi_generic/sg0/device");
+        fs::create_dir_all(&dev).unwrap();
+        fs::write(dev.join("type"), "0\n").unwrap();
+        fs::write(dev.join("vendor"), "WD      \n").unwrap();
+
+        // No ancestor idVendor -> must fail closed!
+        assert!(matches!(
+            validate_wd_sg_sysfs(&root, "sg0"),
+            Err(ProtocolError::InvalidDevice(_))
+        ));
+
+        // Wrong ancestor idVendor -> must fail closed!
+        fs::write(root.join("idVendor"), "0bc2\n").unwrap();
+        assert!(matches!(
+            validate_wd_sg_sysfs(&root, "sg0"),
+            Err(ProtocolError::InvalidDevice(_))
+        ));
+
+        // Western Digital idVendor 1058 -> allowed!
+        fs::write(root.join("idVendor"), "1058\n").unwrap();
+        assert!(validate_wd_sg_sysfs(&root, "sg0").is_ok());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

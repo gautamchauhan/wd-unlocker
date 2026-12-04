@@ -1,3 +1,4 @@
+use std::fmt;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -10,6 +11,7 @@ use crate::protocol::{CipherId, ProtocolError, SecurityStatus, UnlockOutcome};
 use crate::sg::SgDevice;
 
 const HELPER_TIMEOUT: Duration = Duration::from_secs(25);
+const MAX_HELPER_OUTPUT_BYTES: u64 = 64 * 1024;
 
 mod serde_zeroizing_string {
     use serde::{Deserialize, Deserializer, Serializer};
@@ -30,7 +32,7 @@ mod serde_zeroizing_string {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum HelperRequest {
     Probe {
@@ -41,6 +43,22 @@ pub enum HelperRequest {
         #[serde(with = "serde_zeroizing_string")]
         password: Zeroizing<String>,
     },
+}
+
+impl fmt::Debug for HelperRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Probe { sg_device } => f
+                .debug_struct("Probe")
+                .field("sg_device", sg_device)
+                .finish(),
+            Self::Unlock { sg_device, .. } => f
+                .debug_struct("Unlock")
+                .field("sg_device", sg_device)
+                .field("password", &"<redacted>")
+                .finish(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,8 +82,8 @@ pub struct HelperError {
     pub message: String,
 }
 
-impl std::fmt::Display for HelperError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for HelperError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.message)
     }
 }
@@ -145,6 +163,12 @@ pub fn call_helper(request: &HelperRequest) -> Result<HelperResponse, HelperErro
         message: "wd-unlocker-helper binary not found; run ./install.sh to install it".to_string(),
     })?;
 
+    // Serialize before spawning so an error cannot leak an un-reaped child process.
+    let payload = Zeroizing::new(serde_json::to_string(request).map_err(|e| HelperError {
+        kind: ErrorKind::HelperFailed,
+        message: format!("failed to serialize helper request: {e}"),
+    })?);
+
     let mut child = Command::new(&helper_path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -156,27 +180,24 @@ pub fn call_helper(request: &HelperRequest) -> Result<HelperResponse, HelperErro
             message: format!("failed to launch {}: {e}", helper_path.display()),
         })?;
 
-    let payload = Zeroizing::new(serde_json::to_string(request).map_err(|e| HelperError {
-        kind: ErrorKind::HelperFailed,
-        message: format!("failed to serialize helper request: {e}"),
-    })?);
-
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(payload.as_bytes());
         let _ = stdin.flush();
     }
+    // Zeroize and release serialized password immediately after closing stdin.
+    drop(payload);
 
-    let stdout_handle = child.stdout.take().map(|mut s| {
+    let stdout_handle = child.stdout.take().map(|s| {
         std::thread::spawn(move || {
             let mut buf = String::new();
-            let _ = s.read_to_string(&mut buf);
+            let _ = s.take(MAX_HELPER_OUTPUT_BYTES).read_to_string(&mut buf);
             buf
         })
     });
-    let stderr_handle = child.stderr.take().map(|mut s| {
+    let stderr_handle = child.stderr.take().map(|s| {
         std::thread::spawn(move || {
             let mut buf = String::new();
-            let _ = s.read_to_string(&mut buf);
+            let _ = s.take(MAX_HELPER_OUTPUT_BYTES).read_to_string(&mut buf);
             buf
         })
     });
@@ -189,6 +210,12 @@ pub fn call_helper(request: &HelperRequest) -> Result<HelperResponse, HelperErro
                 if start.elapsed() >= HELPER_TIMEOUT {
                     let _ = child.kill();
                     let _ = child.wait();
+                    if let Some(h) = stdout_handle {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
                     return Err(HelperError {
                         kind: ErrorKind::HelperFailed,
                         message: "wd-unlocker-helper timed out waiting for device".to_string(),
@@ -197,6 +224,14 @@ pub fn call_helper(request: &HelperRequest) -> Result<HelperResponse, HelperErro
                 std::thread::sleep(Duration::from_millis(20));
             }
             Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stdout_handle {
+                    let _ = h.join();
+                }
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
                 return Err(HelperError {
                     kind: ErrorKind::HelperFailed,
                     message: format!("failed waiting for helper: {e}"),
@@ -230,32 +265,28 @@ fn running_as_root() -> bool {
 }
 
 pub fn probe_drive(sg_device: &str) -> Result<ProbeResult, HelperError> {
-    if find_helper_binary().is_some() {
-        let req = HelperRequest::Probe {
-            sg_device: sg_device.to_string(),
-        };
-        match call_helper(&req)? {
-            HelperResponse::Probe(res) => Ok(res),
-            HelperResponse::Error(err) => Err(err),
-            HelperResponse::Unlock { .. } => Err(HelperError {
-                kind: ErrorKind::HelperFailed,
-                message: "unexpected unlock response to probe request".to_string(),
-            }),
-        }
-    } else if running_as_root() {
+    // When already running as root, talk to SgDevice directly instead of executing
+    // any helper binary (avoids trusting WD_UNLOCKER_HELPER or sibling paths as root).
+    if running_as_root() {
         let mut dev = SgDevice::open_wd_sg(sg_device)?;
         let (status, hint) = crate::protocol::probe(&mut dev)?;
-        Ok(ProbeResult {
+        return Ok(ProbeResult {
             status: status.security_status,
             cipher: status.cipher_id,
             hint,
-        })
-    } else {
-        Err(HelperError {
-            kind: ErrorKind::HelperNotFound,
-            message: "wd-unlocker-helper binary not found; run ./install.sh to install it"
-                .to_string(),
-        })
+        });
+    }
+
+    let req = HelperRequest::Probe {
+        sg_device: sg_device.to_string(),
+    };
+    match call_helper(&req)? {
+        HelperResponse::Probe(res) => Ok(res),
+        HelperResponse::Error(err) => Err(err),
+        HelperResponse::Unlock { .. } => Err(HelperError {
+            kind: ErrorKind::HelperFailed,
+            message: "unexpected unlock response to probe request".to_string(),
+        }),
     }
 }
 
@@ -263,35 +294,40 @@ pub fn unlock_drive(
     sg_device: &str,
     password: Zeroizing<String>,
 ) -> Result<UnlockOutcome, HelperError> {
-    if find_helper_binary().is_some() {
-        let req = HelperRequest::Unlock {
-            sg_device: sg_device.to_string(),
-            password,
-        };
-        match call_helper(&req)? {
-            HelperResponse::Unlock { outcome } => Ok(outcome),
-            HelperResponse::Error(err) => Err(err),
-            HelperResponse::Probe(_) => Err(HelperError {
-                kind: ErrorKind::HelperFailed,
-                message: "unexpected probe response to unlock request".to_string(),
-            }),
-        }
-    } else if running_as_root() {
+    if running_as_root() {
         let mut dev = SgDevice::open_wd_sg(sg_device)?;
         let outcome = crate::protocol::unlock(&mut dev, &password)?;
-        Ok(outcome)
-    } else {
-        Err(HelperError {
-            kind: ErrorKind::HelperNotFound,
-            message: "wd-unlocker-helper binary not found; run ./install.sh to install it"
-                .to_string(),
-        })
+        return Ok(outcome);
+    }
+
+    let req = HelperRequest::Unlock {
+        sg_device: sg_device.to_string(),
+        password,
+    };
+    match call_helper(&req)? {
+        HelperResponse::Unlock { outcome } => Ok(outcome),
+        HelperResponse::Error(err) => Err(err),
+        HelperResponse::Probe(_) => Err(HelperError {
+            kind: ErrorKind::HelperFailed,
+            message: "unexpected probe response to unlock request".to_string(),
+        }),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn helper_request_debug_redacts_password() {
+        let req = HelperRequest::Unlock {
+            sg_device: "/dev/sg0".to_string(),
+            password: Zeroizing::new("super-secret-pw".to_string()),
+        };
+        let dbg = format!("{req:?}");
+        assert!(!dbg.contains("super-secret-pw"));
+        assert!(dbg.contains("<redacted>"));
+    }
 
     #[test]
     fn helper_request_json_round_trip_with_special_chars() {
