@@ -236,7 +236,7 @@ mkdir -p "$APPS_DIR"
 
 cat > "$DESKTOP_FILE" << 'EOF'
 [Desktop Entry]
-Name=WD Disk Unlocker
+Name=Disk Unlocker for Western Digital
 Comment=Unlock Western Digital Hard Disks without root access
 Exec=/usr/local/bin/wd-unlocker
 Icon=wd-unlocker
@@ -258,7 +258,7 @@ echo "Installation Complete!"
 echo "======================================"
 echo ""
 echo "You can now run WD Unlocker without sudo:"
-echo "  1. GUI: Search for 'WD Disk Unlocker' in your applications menu, or run: wd-unlocker"
+echo "  1. GUI: Search for 'Disk Unlocker for Western Digital' in your applications menu, or run: wd-unlocker"
 echo "  2. CLI: wd-unlocker list | wd-unlocker status | wd-unlocker unlock"
 echo ""
 echo "If a WD drive is already plugged in and access is denied, unplug and reconnect it once"

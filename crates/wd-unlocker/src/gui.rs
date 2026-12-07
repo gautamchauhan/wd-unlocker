@@ -28,6 +28,8 @@ use crate::theme;
 use crate::udisks::{self, VolumeInfo};
 use crate::VERSION;
 
+mod about;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviewMode {
     Locked,
@@ -41,6 +43,7 @@ pub enum PreviewMode {
     DisablePassword,
     Blocked,
     Empty,
+    About,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -354,6 +357,8 @@ struct WdUnlockerApp {
     focus_panel_input_next_frame: bool,
     hide_form_until_unlocked: bool,
     status_banner: Option<(StatusTone, String)>,
+    app_logo: egui::TextureHandle,
+    show_about: bool,
     busy: bool,
     busy_label: String,
     post_unlock_polls: Vec<Instant>,
@@ -482,7 +487,10 @@ fn build_preview_drives(mode: PreviewMode) -> Vec<DriveEntry> {
     };
 
     let (status, hint, volume) = match mode {
-        PreviewMode::Locked | PreviewMode::LockedFilled | PreviewMode::LockedError => (
+        PreviewMode::Locked
+        | PreviewMode::LockedFilled
+        | PreviewMode::LockedError
+        | PreviewMode::About => (
             SecurityStatus::Locked,
             Some("My favorite mountain trail".to_string()),
             None,
@@ -671,6 +679,8 @@ impl WdUnlockerApp {
             focus_panel_input_next_frame: false,
             hide_form_until_unlocked: false,
             status_banner: initial_banner,
+            app_logo: about::load_app_logo(&cc.egui_ctx),
+            show_about: opts.preview == Some(PreviewMode::About),
             busy: false,
             busy_label: String::new(),
             post_unlock_polls: Vec::new(),
@@ -1794,6 +1804,7 @@ fn paint_eye_button(
 
 #[derive(Clone, Copy)]
 enum HeaderAction {
+    About,
     Refresh,
     Minimize,
     Close,
@@ -1837,6 +1848,14 @@ fn paint_header_button(
 
     let stroke = Stroke::new(1.6_f32, fg);
     match action {
+        HeaderAction::About => {
+            painter.circle_stroke(c, 6.6, Stroke::new(1.4_f32, fg));
+            painter.circle_filled(Pos2::new(c.x, c.y - 2.9), 1.05, fg);
+            painter.line_segment(
+                [Pos2::new(c.x, c.y - 0.8), Pos2::new(c.x, c.y + 3.4)],
+                Stroke::new(1.5_f32, fg),
+            );
+        }
         HeaderAction::Refresh => {
             paint_refresh_arrow(painter, c, 5.4, fg);
         }
@@ -2399,6 +2418,7 @@ impl eframe::App for WdUnlockerApp {
         let mut submit_rescan = false;
         let mut submit_open_part: Option<String> = None;
         let mut trigger_refresh = false;
+        about::close_about_on_escape(ctx, &mut self.show_about);
 
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
@@ -2452,7 +2472,7 @@ impl eframe::App for WdUnlockerApp {
                 // Drag region left of header controls
                 let drag_rect = Rect::from_min_max(
                     header_rect.min,
-                    Pos2::new(header_rect.right() - 116.0, header_rect.bottom()),
+                    Pos2::new(header_rect.right() - 148.0, header_rect.bottom()),
                 );
                 let drag_resp = ui.interact(drag_rect, ui.id().with("titlebar_drag"), Sense::drag());
                 if drag_resp.drag_started_by(egui::PointerButton::Primary) {
@@ -2465,47 +2485,31 @@ impl eframe::App for WdUnlockerApp {
                         .layout(egui::Layout::left_to_right(egui::Align::Center)),
                 );
 
-                // WD Monogram Badge with subtle top bevel
-                let (badge_rect, _) =
-                    header_ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
-                let (mono_bg, mono_fg) = if palette.dark {
-                    (palette.wd_blue, Color32::WHITE)
-                } else {
-                    (Color32::WHITE, Color32::from_rgb(0, 74, 140))
-                };
-                header_ui
-                    .painter()
-                    .rect_filled(badge_rect, CornerRadius::same(7), mono_bg);
-                header_ui.painter().line_segment(
-                    [
-                        Pos2::new(badge_rect.left() + 5.0, badge_rect.top() + 1.2),
-                        Pos2::new(badge_rect.right() - 5.0, badge_rect.top() + 1.2),
-                    ],
-                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 65)),
-                );
-                header_ui.painter().text(
-                    badge_rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    "WD",
-                    bold_font(12.0),
-                    mono_fg,
+                // App logo (the project's own shield-and-padlock icon)
+                let (logo_rect, _) =
+                    header_ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
+                header_ui.painter().image(
+                    self.app_logo.id(),
+                    logo_rect,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
                 );
 
-                header_ui.add_space(7.0);
-                // Clean two-line brand lockup with breathing room below descenders
+                header_ui.add_space(6.0);
+                // Two-line name lockup: "Disk Unlocker" / "FOR WESTERN DIGITAL"
                 let (brand_rect, _) =
                     header_ui.allocate_exact_size(Vec2::new(175.0, 34.0), Sense::hover());
                 header_ui.painter().text(
                     Pos2::new(brand_rect.left(), brand_rect.top() + 8.5),
                     egui::Align2::LEFT_CENTER,
-                    "Western Digital",
+                    "Disk Unlocker",
                     bold_font(14.0),
                     palette.header_fg,
                 );
                 header_ui.painter().text(
                     Pos2::new(brand_rect.left(), brand_rect.bottom() - 6.5),
                     egui::Align2::LEFT_CENTER,
-                    "DISK UNLOCKER",
+                    "FOR WESTERN DIGITAL",
                     bold_font(8.8),
                     palette.header_sub,
                 );
@@ -2523,6 +2527,12 @@ impl eframe::App for WdUnlockerApp {
                         .clicked()
                     {
                         trigger_refresh = true;
+                    }
+                    if paint_header_button(ui, HeaderAction::About, true, &palette)
+                        .on_hover_text("About")
+                        .clicked()
+                    {
+                        self.show_about = true;
                     }
                 });
 
@@ -4301,6 +4311,10 @@ impl eframe::App for WdUnlockerApp {
                 );
             });
 
+        if self.show_about && about::show_about_dialog(ctx, &palette, &self.app_logo) {
+            self.show_about = false;
+        }
+
         if trigger_refresh {
             self.start_refresh(ctx, true);
         } else if cancel_panel {
@@ -4403,9 +4417,17 @@ pub fn run_gui(opts: GuiOptions) -> Result<(), eframe::Error> {
         None
     };
 
-    let options = eframe::NativeOptions {
+    eframe::run_native(
+        about::APP_NAME,
+        native_options(),
+        Box::new(move |cc| Ok(Box::new(WdUnlockerApp::new(cc, opts, guard)))),
+    )
+}
+
+fn native_options() -> eframe::NativeOptions {
+    eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("WD Security — Disk Unlocker")
+            .with_title(about::APP_NAME)
             .with_app_id("wd-unlocker")
             .with_inner_size([520.0, 580.0])
             .with_resizable(false)
@@ -4413,13 +4435,7 @@ pub fn run_gui(opts: GuiOptions) -> Result<(), eframe::Error> {
             .with_transparent(true)
             .with_icon(Arc::new(build_app_icon())),
         ..Default::default()
-    };
-
-    eframe::run_native(
-        "WD Security — Disk Unlocker",
-        options,
-        Box::new(move |cc| Ok(Box::new(WdUnlockerApp::new(cc, opts, guard)))),
-    )
+    }
 }
 
 #[cfg(test)]

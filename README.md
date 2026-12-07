@@ -71,7 +71,7 @@ What `./install.sh` does:
 
 ### GUI
 
-Launch **WD Disk Unlocker** from your Applications menu, or run:
+Launch **Disk Unlocker for Western Digital** from your Applications menu, or run:
 
 ```bash
 wd-unlocker

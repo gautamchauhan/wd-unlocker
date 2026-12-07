@@ -38,7 +38,7 @@ CLI OPTIONS:
 GUI OPTIONS:
         --theme <dark|light>                 Override system light/dark theme
         --screenshot <FILE.png>              Capture a PNG screenshot of the window and exit
-        --preview <locked|locked-filled|locked-error|unlocked|unlocked-warning|nolock|set-password|change-password|disable-password|blocked|empty>
+        --preview <locked|locked-filled|locked-error|unlocked|unlocked-warning|nolock|set-password|change-password|disable-password|blocked|empty|about>
                                              Render a preview state (useful with --screenshot)
 
     -h, --help              Print this help message
@@ -82,9 +82,10 @@ fn parse_gui_options(args: &[String]) -> Result<GuiOptions, String> {
                     "disable-password" => PreviewMode::DisablePassword,
                     "blocked" => PreviewMode::Blocked,
                     "empty" => PreviewMode::Empty,
+                    "about" => PreviewMode::About,
                     other => {
                         return Err(format!(
-                            "unknown --preview state '{other}' (expected locked, locked-filled, locked-error, unlocked, unlocked-warning, nolock, set-password, change-password, disable-password, blocked, or empty)"
+                            "unknown --preview state '{other}' (expected locked, locked-filled, locked-error, unlocked, unlocked-warning, nolock, set-password, change-password, disable-password, blocked, empty, or about)"
                         ));
                     }
                 });
