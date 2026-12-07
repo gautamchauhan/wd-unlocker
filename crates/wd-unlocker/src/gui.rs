@@ -10,7 +10,7 @@ use eframe::egui::{
     self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Pos2, Rect,
     RichText, Sense, Stroke, StrokeKind, Vec2,
 };
-use wd_core::detect::{detect_wd_drives, DetectedDrive};
+use wd_core::detect::{detect_wd_drives, wd_drive_fingerprint, DetectedDrive, DriveFingerprint};
 use wd_core::format_size;
 use wd_core::ipc::{
     change_drive_password, disable_drive_password, probe_drive, set_drive_password, unlock_drive,
@@ -23,6 +23,7 @@ use wd_core::protocol::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::hotplug;
 use crate::secret_input::SecretInput;
 use crate::single_instance::{self, InstanceAcquire, SingleInstanceGuard};
 use crate::theme;
@@ -307,10 +308,16 @@ impl WdPalette {
 enum WorkerMsg {
     Activate,
     SystemThemeChanged(bool),
+    /// The set of attached WD drives changed; carries their new fingerprint.
+    DrivesChanged {
+        fingerprint: DriveFingerprint,
+    },
     Refreshed {
         gen: u64,
         drives: Vec<DriveEntry>,
         clear_banner: bool,
+        /// Drive fingerprint taken when the scan started (see `hotplug::decide`).
+        fingerprint: DriveFingerprint,
     },
     UnlockFinished {
         gen: u64,
@@ -368,6 +375,10 @@ struct WdUnlockerApp {
     screenshot_target: Option<PathBuf>,
     screenshot_requested: bool,
     settled_frames: u32,
+    /// Latest hotplug change not yet acted on (see `hotplug::decide`).
+    hotplug_pending: Option<DriveFingerprint>,
+    /// Drive fingerprint taken at the start of the last completed scan.
+    scanned_fingerprint: Option<DriveFingerprint>,
 }
 
 impl Drop for WdUnlockerApp {
@@ -635,6 +646,17 @@ impl WdUnlockerApp {
                 ctx_theme.request_repaint();
             });
         }
+        if opts.screenshot_path.is_none() && opts.preview.is_none() {
+            let tx_hotplug = tx.clone();
+            let ctx_hotplug = cc.egui_ctx.clone();
+            hotplug::spawn_watcher(move |fingerprint| {
+                let sent = tx_hotplug
+                    .send(WorkerMsg::DrivesChanged { fingerprint })
+                    .is_ok();
+                ctx_hotplug.request_repaint();
+                sent
+            });
+        }
 
         let mut initial_password = SecretInput::new();
         if matches!(
@@ -709,6 +731,8 @@ impl WdUnlockerApp {
             screenshot_target: opts.screenshot_path,
             screenshot_requested: false,
             settled_frames: 0,
+            hotplug_pending: None,
+            scanned_fingerprint: None,
         };
 
         if let Some(mode) = opts.preview {
@@ -759,6 +783,31 @@ impl WdUnlockerApp {
         self.active_panel = ActivePanel::Main;
     }
 
+    /// Refresh the drive list after a hotplug change once nothing would be disturbed by it.
+    fn apply_pending_hotplug(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.hotplug_pending.as_ref() else {
+            return;
+        };
+        // A typed password counts as a form in use: a rescan sets `busy`, which would make the
+        // password field read-only (dropping keystrokes) until the scan finishes.
+        let form_in_use = self.active_panel != ActivePanel::Main || !self.password.is_empty();
+        let action = hotplug::decide(
+            pending,
+            self.scanned_fingerprint.as_ref(),
+            self.busy,
+            form_in_use,
+            self.selected_drive().map(|d| d.drive.block_device.as_str()),
+        );
+        match action {
+            hotplug::Action::Discard => self.hotplug_pending = None,
+            hotplug::Action::Wait => {}
+            hotplug::Action::Refresh => {
+                self.hotplug_pending = None;
+                self.start_refresh(ctx, false);
+            }
+        }
+    }
+
     fn start_refresh(&mut self, ctx: &egui::Context, clear_banner: bool) {
         if let Some(mode) = self.preview_mode {
             self.drives = build_preview_drives(mode);
@@ -781,6 +830,8 @@ impl WdUnlockerApp {
         let tx = self.tx.clone();
         let ctx_clone = ctx.clone();
         std::thread::spawn(move || {
+            // Taken before detection so any change after this point is still rescanned.
+            let fingerprint = wd_drive_fingerprint();
             let detected = detect_wd_drives();
             let mut entries: Vec<DriveEntry> = detected
                 .into_iter()
@@ -842,6 +893,7 @@ impl WdUnlockerApp {
                 gen,
                 drives: entries,
                 clear_banner,
+                fingerprint,
             });
             ctx_clone.request_repaint();
         });
@@ -1136,6 +1188,9 @@ impl WdUnlockerApp {
                         self.start_refresh(ctx, false);
                     }
                 }
+                WorkerMsg::DrivesChanged { fingerprint } => {
+                    self.hotplug_pending = Some(fingerprint);
+                }
                 WorkerMsg::SystemThemeChanged(dark) => {
                     self.system_dark_mode = dark;
                     if self.theme_override.is_none() {
@@ -1150,10 +1205,12 @@ impl WdUnlockerApp {
                     gen,
                     drives,
                     clear_banner,
+                    fingerprint,
                 } => {
                     if gen != self.op_gen {
                         continue;
                     }
+                    self.scanned_fingerprint = Some(fingerprint);
                     self.busy = false;
                     self.busy_label.clear();
 
@@ -2457,6 +2514,7 @@ impl eframe::App for WdUnlockerApp {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.process_messages(ctx);
+        self.apply_pending_hotplug(ctx);
 
         let dark_mode = match self.theme_override {
             Some(ThemeOverride::Dark) => true,
@@ -2972,7 +3030,7 @@ impl eframe::App for WdUnlockerApp {
                                     );
                                     ui.label(
                                         RichText::new(
-                                            "Connect a Western Digital My Passport or My Book via USB to get started.",
+                                            "Waiting for a drive. It appears here automatically as soon as it is connected.",
                                         )
                                         .font(regular_font(12.5))
                                         .color(palette.text_secondary),

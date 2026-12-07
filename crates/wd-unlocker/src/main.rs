@@ -1,5 +1,6 @@
 mod cli;
 mod gui;
+mod hotplug;
 mod secret_input;
 mod single_instance;
 mod theme;
