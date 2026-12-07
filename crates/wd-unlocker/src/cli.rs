@@ -775,7 +775,12 @@ fn cmd_change_password(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    match change_drive_password(&target.sg_device, current_password, new_password, hint_update) {
+    match change_drive_password(
+        &target.sg_device,
+        current_password,
+        new_password,
+        hint_update,
+    ) {
         Ok(ChangePasswordOutcome { hint_warning }) => {
             println!("Hardware password changed successfully.");
             if let Some(warn) = hint_warning {

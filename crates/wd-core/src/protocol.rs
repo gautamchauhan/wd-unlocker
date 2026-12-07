@@ -193,7 +193,10 @@ pub enum ProtocolError {
     DeviceNotFound(String),
 
     #[error("SCSI check condition (status=0x{status:02x}, sense={sense:?})")]
-    ScsiCheckCondition { status: u8, sense: Option<ScsiSense> },
+    ScsiCheckCondition {
+        status: u8,
+        sense: Option<ScsiSense>,
+    },
 
     #[error("SCSI transport error (status=0x{status:02x}, host=0x{host_status:04x}, driver=0x{driver_status:04x})")]
     ScsiTransportError {
@@ -220,7 +223,9 @@ pub enum ProtocolError {
     #[error("Incorrect password")]
     WrongPassword { sense: Option<ScsiSense> },
 
-    #[error("Too many failed attempts; unlock is blocked until the drive is unplugged and reconnected")]
+    #[error(
+        "Too many failed attempts; unlock is blocked until the drive is unplugged and reconnected"
+    )]
     UnlockBlocked,
 
     #[error("Unexpected drive security status: {0}")]
@@ -453,9 +458,7 @@ pub fn derive_password_hash(
     salt_utf16: &[u16],
 ) -> Zeroizing<[u8; 32]> {
     let iters = iterations.max(1);
-    let mut input = Zeroizing::new(Vec::with_capacity(
-        (salt_utf16.len() + password.len()) * 2,
-    ));
+    let mut input = Zeroizing::new(Vec::with_capacity((salt_utf16.len() + password.len()) * 2));
     for &u in salt_utf16 {
         input.extend_from_slice(&u.to_le_bytes());
     }
@@ -535,9 +538,12 @@ pub fn unlock<T: ScsiTransport>(
 
     match transport.scsi_write(&cdb, &payload) {
         Ok(()) => Ok(UnlockOutcome::Unlocked),
-        Err(ProtocolError::ScsiCheckCondition { status, sense }) => {
-            Err(diagnose_auth_failure(transport, SecurityStatus::Locked, status, sense))
-        }
+        Err(ProtocolError::ScsiCheckCondition { status, sense }) => Err(diagnose_auth_failure(
+            transport,
+            SecurityStatus::Locked,
+            status,
+            sense,
+        )),
         Err(e) => Err(e),
     }
 }
@@ -661,7 +667,13 @@ pub fn set_password<T: ScsiTransport>(
     };
 
     let new_hash = derive_password_hash(new_password, iterations, &salt_utf16);
-    send_change_passphrase(transport, pwblen, PASS_FLAG_OLD_DEFAULT, None, Some(&new_hash))?;
+    send_change_passphrase(
+        transport,
+        pwblen,
+        PASS_FLAG_OLD_DEFAULT,
+        None,
+        Some(&new_hash),
+    )?;
     Ok(SetPasswordOutcome::PasswordSet)
 }
 
@@ -845,9 +857,9 @@ pub fn probe<T: ScsiTransport>(
 ) -> Result<(EncryptionStatus, Option<String>), ProtocolError> {
     let status = get_encryption_status(transport)?;
     let hint = match status.security_status {
-        SecurityStatus::Locked
-        | SecurityStatus::Unlocked
-        | SecurityStatus::LockedUnlockBlocked => read_hsb1(transport).ok().and_then(|h| h.hint),
+        SecurityStatus::Locked | SecurityStatus::Unlocked | SecurityStatus::LockedUnlockBlocked => {
+            read_hsb1(transport).ok().and_then(|h| h.hint)
+        }
         _ => None,
     };
     Ok((status, hint))
@@ -1080,7 +1092,10 @@ mod tests {
         let outcome = unlock(&mut mock, "hello").unwrap();
         assert_eq!(outcome, UnlockOutcome::Unlocked);
         mock.assert_exhausted();
-        assert_eq!(&mock.written_payloads[0][0..8], &[0x45, 0, 0, 0, 0, 0, 0, 32]);
+        assert_eq!(
+            &mock.written_payloads[0][0..8],
+            &[0x45, 0, 0, 0, 0, 0, 0, 32]
+        );
         assert_eq!(
             to_hex(&mock.written_payloads[0][8..]),
             "c5efb66ed4ebdffa82903a0cd75ca7c7a57d3052ecb48a73f53cdda543fd5134"
@@ -1109,7 +1124,10 @@ mod tests {
         let outcome = unlock(&mut mock, "hello").unwrap();
         assert_eq!(outcome, UnlockOutcome::Unlocked);
         mock.assert_exhausted();
-        assert_eq!(&mock.written_payloads[0][0..8], &[0x45, 0, 0, 0, 0, 0, 0, 16]);
+        assert_eq!(
+            &mock.written_payloads[0][0..8],
+            &[0x45, 0, 0, 0, 0, 0, 0, 16]
+        );
         assert_eq!(mock.written_payloads[0].len(), 24);
     }
 
@@ -1543,7 +1561,10 @@ mod tests {
         assert_eq!(res_set.hint_warning, None);
         mock_set.assert_exhausted();
         assert_eq!(mock_set.written_payloads[1], expected_set.to_vec());
-        assert_eq!(&mock_set.written_payloads[1][4..8], &[0xAA, 0xBB, 0xCC, 0xDD]);
+        assert_eq!(
+            &mock_set.written_payloads[1][4..8],
+            &[0xAA, 0xBB, 0xCC, 0xDD]
+        );
 
         // Clear hint when 0xDA fails after 0xC1 0xE2 succeeded -> Ok with hint_warning
         let mut mock_warn = MockTransport::new(vec![
@@ -1638,8 +1659,8 @@ mod tests {
                 response: Ok(build_status_bytes(0x06, 0x28)),
             },
         ]);
-        let err2 = change_password(&mut mock_blocked, "wrong5", "new", &HintUpdate::Clear)
-            .unwrap_err();
+        let err2 =
+            change_password(&mut mock_blocked, "wrong5", "new", &HintUpdate::Clear).unwrap_err();
         assert!(matches!(err2, ProtocolError::UnlockBlocked));
         mock_blocked.assert_exhausted();
 
@@ -1667,7 +1688,8 @@ mod tests {
                     }),
                 },
             ]);
-            let err_hw = change_password(&mut mock_hw, "old", "new", &HintUpdate::Keep).unwrap_err();
+            let err_hw =
+                change_password(&mut mock_hw, "old", "new", &HintUpdate::Keep).unwrap_err();
             assert!(matches!(err_hw, ProtocolError::ScsiCheckCondition { .. }));
             mock_hw.assert_exhausted();
         }

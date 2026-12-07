@@ -41,12 +41,10 @@ fn handle_request(req: HelperRequest) -> HelperResponse {
             new_password,
             hint,
         } => match SgDevice::open_wd_sg(&sg_device) {
-            Ok(mut dev) => {
-                match protocol::set_password(&mut dev, &new_password, hint.as_deref()) {
-                    Ok(outcome) => HelperResponse::SetPassword { outcome },
-                    Err(err) => HelperResponse::Error(HelperError::from(err)),
-                }
-            }
+            Ok(mut dev) => match protocol::set_password(&mut dev, &new_password, hint.as_deref()) {
+                Ok(outcome) => HelperResponse::SetPassword { outcome },
+                Err(err) => HelperResponse::Error(HelperError::from(err)),
+            },
             Err(err) => HelperResponse::Error(HelperError::from(err)),
         },
         HelperRequest::ChangePassword {
@@ -79,7 +77,9 @@ fn handle_request(req: HelperRequest) -> HelperResponse {
     }
 }
 
-fn read_bounded_utf8_from_reader<R: Read>(reader: &mut R) -> Result<Zeroizing<String>, HelperError> {
+fn read_bounded_utf8_from_reader<R: Read>(
+    reader: &mut R,
+) -> Result<Zeroizing<String>, HelperError> {
     // Pre-allocate a fixed-size buffer and read directly into slices (avoiding Read::read_to_end,
     // which calls Vec::reserve(32) near capacity and can reallocate without zeroizing old memory).
     let mut raw = Zeroizing::new(vec![0u8; MAX_HELPER_STDIN_BYTES + 1]);
@@ -106,16 +106,14 @@ fn read_bounded_utf8_from_reader<R: Read>(reader: &mut R) -> Result<Zeroizing<St
     }
 
     raw.truncate(total);
-    let text = Zeroizing::new(
-        String::from_utf8(std::mem::take(&mut *raw)).map_err(|e| {
-            let mut bad_bytes = e.into_bytes();
-            bad_bytes.zeroize();
-            HelperError {
-                kind: ErrorKind::HelperFailed,
-                message: "request on stdin is not valid UTF-8".to_string(),
-            }
-        })?,
-    );
+    let text = Zeroizing::new(String::from_utf8(std::mem::take(&mut *raw)).map_err(|e| {
+        let mut bad_bytes = e.into_bytes();
+        bad_bytes.zeroize();
+        HelperError {
+            kind: ErrorKind::HelperFailed,
+            message: "request on stdin is not valid UTF-8".to_string(),
+        }
+    })?);
     Ok(text)
 }
 

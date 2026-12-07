@@ -418,9 +418,10 @@ fn setup_fonts(ctx: &egui::Context) {
     ]);
 
     if let Some(bytes) = regular_bytes {
-        fonts
-            .font_data
-            .insert("wd_regular".to_owned(), Arc::new(FontData::from_owned(bytes)));
+        fonts.font_data.insert(
+            "wd_regular".to_owned(),
+            Arc::new(FontData::from_owned(bytes)),
+        );
         fonts
             .families
             .entry(FontFamily::Proportional)
@@ -827,7 +828,8 @@ impl WdUnlockerApp {
             return;
         }
         if self.password.is_empty() {
-            self.status_banner = Some((StatusTone::Error, "Please enter your password.".to_string()));
+            self.status_banner =
+                Some((StatusTone::Error, "Please enter your password.".to_string()));
             return;
         }
         let Some(entry) = self.selected_drive() else {
@@ -858,7 +860,9 @@ impl WdUnlockerApp {
             let result = unlock_drive(&sg_device, password);
             let rescan_warning = match &result {
                 Ok(UnlockOutcome::Unlocked) => udisks::rescan_after_unlock(&block_name).err(),
-                Ok(UnlockOutcome::AlreadyUnlocked) if !udisks::has_sysfs_partitions(&block_name) => {
+                Ok(UnlockOutcome::AlreadyUnlocked)
+                    if !udisks::has_sysfs_partitions(&block_name) =>
+                {
                     udisks::rescan_after_unlock(&block_name).err()
                 }
                 _ => None,
@@ -1132,9 +1136,7 @@ impl WdUnlockerApp {
                     self.busy = false;
                     self.busy_label.clear();
 
-                    let prev_block = self
-                        .selected_drive()
-                        .map(|d| d.drive.block_device.clone());
+                    let prev_block = self.selected_drive().map(|d| d.drive.block_device.clone());
                     self.drives = drives;
 
                     if let Some(ref prev) = prev_block {
@@ -1190,9 +1192,7 @@ impl WdUnlockerApp {
                         }
                     }
 
-                    let new_block = self
-                        .selected_drive()
-                        .map(|d| d.drive.block_device.clone());
+                    let new_block = self.selected_drive().map(|d| d.drive.block_device.clone());
                     let target_changed = prev_block != new_block;
                     if target_changed {
                         self.clear_password(ctx);
@@ -1524,10 +1524,8 @@ impl WdUnlockerApp {
 
                     match result {
                         Ok(_) => {
-                            self.status_banner = Some((
-                                StatusTone::Success,
-                                "Opened volume in Files.".to_string(),
-                            ));
+                            self.status_banner =
+                                Some((StatusTone::Success, "Opened volume in Files.".to_string()));
                             self.start_refresh(ctx, false);
                         }
                         Err(err) => {
@@ -1660,7 +1658,10 @@ fn paint_refresh_arrow(painter: &egui::Painter, center: Pos2, radius: f32, color
     let mut pts = Vec::with_capacity(steps + 1);
     for i in 0..=steps {
         let a = start_angle + (i as f32 / steps as f32) * sweep;
-        pts.push(Pos2::new(center.x + radius * a.cos(), center.y + radius * a.sin()));
+        pts.push(Pos2::new(
+            center.x + radius * a.cos(),
+            center.y + radius * a.sin(),
+        ));
     }
     painter.add(egui::Shape::line(pts, stroke));
 
@@ -1842,14 +1843,23 @@ fn paint_header_button(
         }
         HeaderAction::Minimize => {
             painter.line_segment(
-                [Pos2::new(c.x - 5.0, c.y + 1.5), Pos2::new(c.x + 5.0, c.y + 1.5)],
+                [
+                    Pos2::new(c.x - 5.0, c.y + 1.5),
+                    Pos2::new(c.x + 5.0, c.y + 1.5),
+                ],
                 stroke,
             );
         }
         HeaderAction::Close => {
             let d = 4.4_f32;
-            painter.line_segment([Pos2::new(c.x - d, c.y - d), Pos2::new(c.x + d, c.y + d)], stroke);
-            painter.line_segment([Pos2::new(c.x + d, c.y - d), Pos2::new(c.x - d, c.y + d)], stroke);
+            painter.line_segment(
+                [Pos2::new(c.x - d, c.y - d), Pos2::new(c.x + d, c.y + d)],
+                stroke,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x + d, c.y - d), Pos2::new(c.x - d, c.y + d)],
+                stroke,
+            );
         }
     }
 
@@ -1859,11 +1869,7 @@ fn paint_header_button(
 /// Hardware-grade vector illustration of a Western Digital My Passport external drive:
 /// soft ambient halo, 1px specular bevel rim, two-tone matte + 3D molded ribbed lower half,
 /// USB port notch, embossed WD logo, 3-layer glowing LED, and status badge.
-fn paint_wd_drive_illustration(
-    ui: &mut egui::Ui,
-    state: DriveVisualState,
-    palette: &WdPalette,
-) {
+fn paint_wd_drive_illustration(ui: &mut egui::Ui, state: DriveVisualState, palette: &WdPalette) {
     let (alloc_rect, _) = ui.allocate_exact_size(Vec2::new(92.0, 110.0), Sense::hover());
     let painter = ui.painter();
 
@@ -2116,8 +2122,7 @@ fn paint_accent_card(
         Pos2::new(r.left() + 1.0, r.top() + 8.0),
         Pos2::new(r.left() + 4.0, r.bottom() - 8.0),
     );
-    ui.painter()
-        .rect_filled(bar, CornerRadius::same(2), accent);
+    ui.painter().rect_filled(bar, CornerRadius::same(2), accent);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2148,8 +2153,7 @@ fn filled_action_button(
         base_fill
     };
 
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(8), fill);
+    ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
 
     if enabled {
         // Subtle 1px top highlight inside active filled button
@@ -2327,8 +2331,7 @@ fn secondary_button(
     } else {
         palette.secondary_bg
     };
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(8), fill);
+    ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
     ui.painter().rect_stroke(
         rect,
         CornerRadius::same(8),
@@ -4383,7 +4386,10 @@ fn build_app_icon() -> egui::IconData {
     rgba.truncate(info.buffer_size());
     assert_eq!(info.color_type, png::ColorType::Rgba);
     assert_eq!(info.bit_depth, png::BitDepth::Eight);
-    assert_eq!(rgba.len(), (info.width as usize) * (info.height as usize) * 4);
+    assert_eq!(
+        rgba.len(),
+        (info.width as usize) * (info.height as usize) * 4
+    );
     egui::IconData {
         rgba,
         width: info.width,

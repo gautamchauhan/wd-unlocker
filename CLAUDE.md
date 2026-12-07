@@ -30,6 +30,7 @@ This file defines the repository workflow, code standards, and security invarian
 Run all checks locally before pushing:
 
 ```bash
+cargo fmt --all -- --check
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo build --release --workspace

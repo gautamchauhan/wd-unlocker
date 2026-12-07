@@ -111,8 +111,8 @@ pub fn detect_wd_drives_in(sys_root: &Path) -> Vec<DetectedDrive> {
         let Some(scsi_type) = read_trimmed(&device_dir.join("type")) else {
             continue;
         };
-        let Some(size_sectors) = read_trimmed(&block_dir.join("size"))
-            .and_then(|s| s.parse::<u64>().ok())
+        let Some(size_sectors) =
+            read_trimmed(&block_dir.join("size")).and_then(|s| s.parse::<u64>().ok())
         else {
             continue;
         };
