@@ -1,5 +1,5 @@
 name: Feature request
-description: Suggest a new feature, hardware support, or improvement for WD Unlocker
+description: Suggest a new feature, hardware support, or improvement for Disk Unlocker for Western Digital
 labels: ["enhancement"]
 body:
   - type: textarea

@@ -1,4 +1,4 @@
-# Releasing WD Unlocker
+# Releasing Disk Unlocker for Western Digital
 
 This document describes the release process for `wd-unlocker`. All changes to `main` go through a pull request with passing CI checks.
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-# WD Unlocker Installation Script
+# Disk Unlocker for Western Digital installation script
 # Builds the pure-Rust binaries from source (or installs prebuilt binaries from
 # a release tarball) and performs the one-time system setup required for
 # passwordless, non-root disk unlocking at runtime.
@@ -53,9 +53,9 @@ for arg in "$@"; do
     esac
 done
 
-echo "======================================"
-echo "WD Unlocker Installation Script"
-echo "======================================"
+echo "======================================================"
+echo "Disk Unlocker for Western Digital: Installation Script"
+echo "======================================================"
 echo ""
 
 if [ "${EUID}" -eq 0 ]; then
@@ -260,7 +260,7 @@ mkdir -p "$APPS_DIR"
 cat > "$DESKTOP_FILE" << 'EOF'
 [Desktop Entry]
 Name=Disk Unlocker for Western Digital
-Comment=Unlock Western Digital Hard Disks without root access
+Comment=Unlock Western Digital hardware-encrypted drives without root access
 Exec=/usr/local/bin/wd-unlocker
 Icon=wd-unlocker
 Terminal=false
@@ -276,9 +276,9 @@ if command -v update-desktop-database >/dev/null 2>&1; then
 fi
 
 echo ""
-echo "======================================"
+echo "======================================================"
 echo "Installation Complete!"
-echo "======================================"
+echo "======================================================"
 echo ""
 echo "You can now run Disk Unlocker for Western Digital without sudo:"
 echo "  1. GUI: Search for 'Disk Unlocker for Western Digital' in your applications menu, or run: wd-unlocker"

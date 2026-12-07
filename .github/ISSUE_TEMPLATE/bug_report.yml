@@ -1,5 +1,5 @@
 name: Bug report
-description: Report a bug, hardware compatibility issue, or unlock failure in WD Unlocker
+description: Report a bug, hardware compatibility issue, or unlock failure in Disk Unlocker for Western Digital
 labels: ["bug"]
 body:
   - type: markdown
@@ -10,7 +10,7 @@ body:
   - type: input
     id: version
     attributes:
-      label: WD Unlocker version
+      label: App version
       description: Output of `wd-unlocker --version` or commit SHA if built from source
       placeholder: "0.3.0"
     validations:
