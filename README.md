@@ -23,7 +23,7 @@ A pure-Rust GUI and CLI application for unlocking hardware-encrypted Western Dig
 - **Accurate hardware status detection** — queries the drive's actual encryption state (`Locked`, `Unlocked`, `No lock`, `Locked — unlock blocked`) and cipher (`AES-256-XTS`, etc.) via SCSI
 - **Password hint display** — reads and displays the stored Handy Store Block 1 (HSB1) password hint when a drive is locked
 - **Multi-drive support** — detects all connected WD My Passport / My Book drives with a selector in the GUI and `--device` support in the CLI
-- **System theme aware** — handcrafted dark and light themes with a frameless Western Digital hardware UI on Wayland and X11
+- **System theme aware** — handcrafted dark and light themes in a frameless window on Wayland and X11
 - **Single-instance app** — launching the app again focuses and refreshes the existing window instead of opening duplicates
 - **One-click Open in Files** — detects volume label/filesystem via UDisks2 and mounts & opens the unlocked drive directly without root
 - **Memory-safe secret handling** — passwords and derived hashes are never written to temp files or passed via shell/argv, and are kept in zeroized buffers; the GUI's password fields edit one fixed buffer in place instead of using egui's `TextEdit`, which copies its text (keystroke and clipboard events from the desktop session are outside the app's control)
@@ -174,7 +174,7 @@ To avoid running the GUI as root (`uid=0`) or giving `CAP_SYS_RAWIO` to a large 
 
 ### Security & Privacy
 
-- **100% offline:** `wd-unlocker` makes zero network connections and collects no telemetry.
+- **100% offline:** Disk Unlocker for Western Digital makes zero network connections and collects no telemetry.
 - **Vulnerability disclosure:** Please report security issues privately rather than opening a public issue — see [SECURITY.md](SECURITY.md).
 
 ## Workspace Layout

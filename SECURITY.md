@@ -21,7 +21,7 @@ Include a description of the issue, reproduction steps or proof of concept, affe
 
 ## Security Scope & Architecture
 
-`wd-unlocker` is a fully offline, local-only tool. It makes **zero network connections** and collects **no telemetry**.
+Disk Unlocker for Western Digital (`wd-unlocker`) is a fully offline, local-only tool. It makes **zero network connections** and collects **no telemetry**.
 
 The security-sensitive attack surface includes:
 

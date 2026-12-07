@@ -260,7 +260,7 @@ mkdir -p "$APPS_DIR"
 cat > "$DESKTOP_FILE" << 'EOF'
 [Desktop Entry]
 Name=Disk Unlocker for Western Digital
-Comment=Unlock Western Digital Hard Disks without root access
+Comment=Unlock Western Digital hardware-encrypted drives without root access
 Exec=/usr/local/bin/wd-unlocker
 Icon=wd-unlocker
 Terminal=false

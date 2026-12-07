@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-# Uninstall script for Disk Unlocker for Western Digital
+# Disk Unlocker for Western Digital uninstall script
 
 set -euo pipefail
 
