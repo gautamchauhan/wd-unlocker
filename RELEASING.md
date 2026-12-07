@@ -42,75 +42,80 @@ gh pr create --title "Release vX.Y.Z" --body "Fixes #<issue>"
 
 Wait for all required CI checks (`Rust (test, clippy, build)` and `Scripts & hygiene`) to pass, then squash-merge the PR into `main`.
 
-## 3. Tag and Build Release Artifacts
+## 3. Dry-Run the Release Packaging
 
-Pull the merged commit on `main` and create an annotated tag:
+Release artifacts are built, packaged, signed, and published only by the `Release` workflow (`.github/workflows/release.yml`). Before tagging, run the same packaging script the workflow runs on the merged commit, so problems surface while no tag exists yet:
 
 ```bash
 git checkout main
 git pull --ff-only origin main
+rm -rf dist
+scripts/package-release.sh X.Y.Z
+```
+
+`scripts/package-release.sh` checks that `X.Y.Z` equals the `[workspace.package]` version in `Cargo.toml` and that `CHANGELOG.md` has a non-empty `## [X.Y.Z]` section, builds the release binaries for `x86_64-unknown-linux-gnu`, checks that `wd-unlocker-helper` links no GUI/D-Bus libraries, and packages `dist/wd-unlocker-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz` (both binaries, `install.sh`, `uninstall.sh`, `README.md`, `LICENSE`, `udev/`, and `assets/`). It writes `dist/SHA256SUMS` and `dist/release-notes.md` (the `CHANGELOG.md` section the workflow will publish as release notes), then smoke-checks the tarball exactly as users receive it: checksum, extraction into a fresh directory, the layout that `install.sh --prebuilt` expects, ELF binaries, `--help`, `wd-unlocker --version`, and helper linkage. It prints `Tarball smoke check passed` on success; on any failure it exits non-zero and removes `dist/`.
+
+The local `dist/` is only for checking. Never upload it; remove it when done:
+
+```bash
+rm -rf dist
+```
+
+The `Release` workflow also runs this dry run, without attesting or publishing anything, on pull requests that change `.github/workflows/release.yml`, `scripts/package-release.sh`, `Cargo.toml`, or `Cargo.lock`, so the release PR that bumps the version gets one too.
+
+## 4. Tag and Watch the Release Workflow
+
+Create an annotated tag on the merged commit on `main` and push it. The workflow refuses to build a tag whose commit is not on `main`:
+
+```bash
 git tag -a vX.Y.Z -m "Release vX.Y.Z"
 git push origin vX.Y.Z
 ```
 
-Build release binaries and package the Linux `x86_64` tarball with checksums:
+Pushing the tag starts the `Release` workflow:
+
+1. **Build, package & smoke-check** (read-only token): fails unless the tagged commit is on `main` and the tag is exactly `v` followed by the `[workspace.package]` version, runs `cargo test --workspace`, then runs `scripts/package-release.sh`.
+2. **Attest & publish GitHub Release**: signs the tarball with a Sigstore-backed GitHub build provenance attestation (`actions/attest`), verifies the resulting bundle with `gh attestation verify`, and creates the GitHub Release `vX.Y.Z` with the `CHANGELOG.md` section as its notes, attaching the tarball, `SHA256SUMS`, and the attestation bundle `wd-unlocker-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz.sigstore.json`. A version with a pre-release suffix (for example `vX.Y.Z-rc.1`, which needs its own `## [X.Y.Z-rc.1]` section in `CHANGELOG.md`) is published as a GitHub pre-release, so it never becomes the latest release.
+
+Find the run (it can take a few seconds to appear) and watch it until it finishes:
 
 ```bash
-cargo build --release --workspace
-mkdir -p dist/wd-unlocker-vX.Y.Z-x86_64-unknown-linux-gnu
-cp target/release/wd-unlocker target/release/wd-unlocker-helper \
-   install.sh uninstall.sh README.md LICENSE \
-   dist/wd-unlocker-vX.Y.Z-x86_64-unknown-linux-gnu/
-cp -r udev assets dist/wd-unlocker-vX.Y.Z-x86_64-unknown-linux-gnu/
-tar -C dist -czf dist/wd-unlocker-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz \
-    wd-unlocker-vX.Y.Z-x86_64-unknown-linux-gnu
-(cd dist && sha256sum wd-unlocker-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz > SHA256SUMS)
+gh run list --workflow release.yml --branch vX.Y.Z
+gh run watch <run-id> --exit-status
 ```
 
-Smoke-check the packaged tarball exactly as users will receive it: verify the checksum, extract it into a fresh directory, and confirm the layout that `install.sh --prebuilt` expects. The checksum, the extraction, and every check run inside a `set -e` subshell, so a failed checksum (or any failed check) stops the block before `Tarball smoke check passed` is printed; the temporary directory is created before the subshell and removed after it either way:
+**Do not upload release artifacts by hand** (no `gh release create` or `gh release upload` with locally built files, and no uploads through the web UI). A hand-built upload has no attestation, so it defeats the point of signing releases, and users' `gh attestation verify` rejects it. If the workflow fails:
+
+- If only the publish job failed for a transient reason and no release was created, re-run it within a day (the packaged files are kept for one day): `gh run rerun <run-id> --failed`.
+- If the build job failed (so nothing was attested), fix the problem through a normal pull request, delete the tag (`git push --delete origin vX.Y.Z` and `git tag -d vX.Y.Z`), and tag the fixed commit on `main` again.
+- If the publish job failed after its `Attest build provenance` step succeeded, that build is already attested for `vX.Y.Z`: do not move the tag. Fix the problem and release a new patch version instead, so each tag only ever has one attested build.
+
+## 5. Verify the Published Release
+
+Download the published files into a fresh directory and verify them exactly as a user would, with both verification commands from `README.md` (through the GitHub API, and against the attached `.sigstore.json` bundle). This needs GitHub CLI 2.102.0 or newer, logged in with `gh auth login`. Every step runs inside a `set -e` subshell, so any failure stops the block before `Published release verified` is printed:
 
 ```bash
-SMOKE_DIR="$(mktemp -d)"
+VERSION=X.Y.Z
+PKG="wd-unlocker-v${VERSION}-x86_64-unknown-linux-gnu"
+VERIFY_DIR="$(mktemp -d)"
 (
   set -e
-  cd dist
+  cd "$VERIFY_DIR"
+  gh release download "v${VERSION}" --repo gautamchauhan/wd-unlocker
+  ls -l
+  gh attestation verify "${PKG}.tar.gz" \
+    --repo gautamchauhan/wd-unlocker \
+    --signer-workflow gautamchauhan/wd-unlocker/.github/workflows/release.yml \
+    --source-ref "refs/tags/v${VERSION}"
+  gh attestation verify "${PKG}.tar.gz" \
+    --bundle "${PKG}.tar.gz.sigstore.json" \
+    --repo gautamchauhan/wd-unlocker \
+    --signer-workflow gautamchauhan/wd-unlocker/.github/workflows/release.yml \
+    --source-ref "refs/tags/v${VERSION}"
   sha256sum -c SHA256SUMS
-  tar -C "$SMOKE_DIR" -xzf wd-unlocker-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz
-  cd "$SMOKE_DIR/wd-unlocker-vX.Y.Z-x86_64-unknown-linux-gnu"
-  for f in wd-unlocker wd-unlocker-helper install.sh uninstall.sh; do
-    test -x "$f" || { echo "missing or not executable: $f"; exit 1; }
-  done
-  for f in README.md LICENSE udev/70-wd-unlocker.rules; do
-    test -f "$f" || { echo "missing: $f"; exit 1; }
-  done
-  for size in 16x16 24x24 32x32 48x48 64x64 128x128 256x256 512x512; do
-    test -f "assets/icons/hicolor/$size/apps/wd-unlocker.png" || { echo "missing icon: $size"; exit 1; }
-  done
-  for f in wd-unlocker wd-unlocker-helper; do
-    test "$(head -c 4 "$f" | od -An -tx1 | tr -d ' \n')" = "7f454c46" || { echo "not an ELF binary: $f"; exit 1; }
-  done
-  ./install.sh --help >/dev/null
-  ./wd-unlocker --help >/dev/null
-  if ldd ./wd-unlocker-helper | grep -iE 'x11|wayland|gl|gtk|dbus|python'; then
-    echo "wd-unlocker-helper links GUI/D-Bus libraries"; exit 1
-  fi
-  echo "Tarball smoke check passed"
+  echo "Published release verified"
 )
-rm -rf "$SMOKE_DIR"
+rm -rf "$VERIFY_DIR"
 ```
 
-Do not publish the release unless the checksum reports `OK` and the smoke check prints `Tarball smoke check passed`.
-
-## 4. Publish the GitHub Release
-
-Create the GitHub Release from the tag, attaching the tarball and `SHA256SUMS`, with release notes matching `CHANGELOG.md`:
-
-```bash
-gh release create vX.Y.Z \
-  dist/wd-unlocker-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz \
-  dist/SHA256SUMS \
-  --title "vX.Y.Z" \
-  --notes-file <(awk '/^## \[X\.Y\.Z\]/{f=1;next}/^## \[/{f=0}f' CHANGELOG.md)
-```
-
-Remove the temporary `dist/` directory after verifying the published release page.
+The release must list exactly the tarball, `SHA256SUMS`, and the `.sigstore.json` bundle, and its notes must match the `## [X.Y.Z]` section of `CHANGELOG.md`. If any check fails, delete the release (`gh release delete vX.Y.Z`) and investigate before publishing again.

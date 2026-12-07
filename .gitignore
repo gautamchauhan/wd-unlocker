@@ -1,6 +1,9 @@
 # Rust build artifacts (Cargo.lock is kept tracked for reproducible binary builds)
 /target
 
+# Release packaging output (scripts/package-release.sh)
+/dist
+
 # IDE
 .vscode/
 .idea/

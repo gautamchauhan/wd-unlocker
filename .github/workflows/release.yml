@@ -1,0 +1,188 @@
+name: Release
+
+# Pushing a v* tag on a commit on main builds, packages, attests, and publishes
+# a GitHub Release. Pull requests that change this workflow, the packaging
+# script, Cargo.toml, or Cargo.lock (such as release PRs that bump the version)
+# run the build job only, as a dry run that never attests or publishes anything.
+on:
+  push:
+    tags:
+      - "v*"
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - scripts/package-release.sh
+      - Cargo.toml
+      - Cargo.lock
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  RUST_VERSION: "1.99.1"
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Build, package & smoke-check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # Read-only token, no OIDC: dependency build scripts and proc macros run in
+    # this job, so it cannot mint signing tokens or write releases. No build
+    # cache is restored, so a poisoned cache cannot reach release binaries.
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tarball: ${{ steps.version.outputs.tarball }}
+    steps:
+      # Full history, so the tagged commit can be checked against origin/main.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check tagged commit is on main
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if ! git rev-parse --verify --quiet refs/remotes/origin/main >/dev/null; then
+            echo "::error::origin/main is not in the checkout, so the tagged commit cannot be checked."
+            exit 1
+          fi
+          if [ "$EVENT_NAME" != "push" ]; then
+            echo "Pull-request dry run: origin/main is available; the on-main check runs for tags only."
+            exit 0
+          fi
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main; then
+            echo "::error::Tag ${REF_NAME} points at ${GITHUB_SHA}, which is not on main. Create release tags on main only."
+            exit 1
+          fi
+          echo "Tag ${REF_NAME} points at ${GITHUB_SHA}, which is on main."
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install "${RUST_VERSION}" --profile minimal
+          rustup default "${RUST_VERSION}"
+          rustc --version
+          cargo --version
+
+      - name: Check tag matches Cargo.toml version
+        id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          version="$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "wd-unlocker") | .version')"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Unexpected wd-unlocker version '${version}' in Cargo.toml."
+            exit 1
+          fi
+          if [ "$EVENT_NAME" = "push" ]; then
+            if [ "$REF_TYPE" != "tag" ] || [ "$REF_NAME" != "v${version}" ]; then
+              echo "::error::Tag '${REF_NAME}' does not match 'v${version}' from Cargo.toml [workspace.package]."
+              exit 1
+            fi
+            echo "Releasing tag ${REF_NAME}"
+          else
+            echo "Pull-request dry run for version ${version} (nothing is attested or published)"
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "tarball=wd-unlocker-v${version}-x86_64-unknown-linux-gnu.tar.gz" >> "$GITHUB_OUTPUT"
+
+      - name: Run workspace unit tests
+        run: cargo test --workspace --locked
+
+      # Checks the CHANGELOG.md section, builds the release binaries, checks the
+      # helper's linkage, packages the tarball and SHA256SUMS, and smoke-checks it.
+      - name: Build, package, and smoke-check release tarball
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: scripts/package-release.sh "$VERSION"
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Attest & publish GitHub Release
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # Runs no repository code: only pinned actions, sha256sum, and gh.
+    permissions:
+      contents: write # create the GitHub Release
+      id-token: write # request the Sigstore signing certificate
+      attestations: write # store the attestation
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-dist
+          path: dist
+
+      # Both files come from the same build artifact, so this only detects
+      # corruption in transfer between the jobs. It is not tamper protection.
+      - name: Check for transfer corruption
+        working-directory: dist
+        run: sha256sum -c SHA256SUMS
+
+      - name: Attest build provenance
+        id: attest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/${{ needs.build.outputs.tarball }}
+
+      - name: Verify attestation as users will
+        env:
+          BUNDLE_PATH: ${{ steps.attest.outputs.bundle-path }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TARBALL: ${{ needs.build.outputs.tarball }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          cp "$BUNDLE_PATH" "dist/${TARBALL}.sigstore.json"
+          gh --version
+          gh attestation verify "dist/${TARBALL}" \
+            --bundle "dist/${TARBALL}.sigstore.json" \
+            --repo "$REPO" \
+            --signer-workflow "${REPO}/.github/workflows/release.yml" \
+            --source-ref "refs/tags/v${VERSION}"
+          echo "Attestation bundle verified"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          TARBALL: ${{ needs.build.outputs.tarball }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          # A pre-release version (for example 0.4.0-rc.1) must not become "Latest".
+          prerelease=()
+          if [[ "$VERSION" == *-* ]]; then
+            prerelease=(--prerelease)
+          fi
+          gh release create "$TAG" \
+            --repo "$REPO" \
+            --verify-tag \
+            --title "$TAG" \
+            --notes-file dist/release-notes.md \
+            "${prerelease[@]}" \
+            "dist/${TARBALL}" \
+            dist/SHA256SUMS \
+            "dist/${TARBALL}.sigstore.json"

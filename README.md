@@ -43,11 +43,19 @@ Run the installation script as your **normal user** (do not prefix with `sudo` â
 ```bash
 # From a release tarball (uses prebuilt binaries automatically).
 # Download the .tar.gz and SHA256SUMS from the same release into one directory,
-# then run this from that directory. Each step runs only if the previous one
-# succeeded, so a failed checksum stops before anything is extracted or installed:
-sha256sum -c SHA256SUMS && \
-  tar -xzf wd-unlocker-v*-x86_64-unknown-linux-gnu.tar.gz && \
-  cd wd-unlocker-v*-x86_64-unknown-linux-gnu && \
+# set VERSION to that release (without the leading "v"), then run this from that
+# directory. Each step runs only if the previous one succeeded, so a failed
+# signature or checksum check stops before anything is extracted or installed.
+# Needs GitHub CLI 2.102.0 or newer, logged in with `gh auth login`:
+VERSION=X.Y.Z
+PKG="wd-unlocker-v${VERSION}-x86_64-unknown-linux-gnu"
+gh attestation verify "${PKG}.tar.gz" \
+    --repo gautamchauhan/wd-unlocker \
+    --signer-workflow gautamchauhan/wd-unlocker/.github/workflows/release.yml \
+    --source-ref "refs/tags/v${VERSION}" && \
+  sha256sum -c SHA256SUMS && \
+  tar -xzf "${PKG}.tar.gz" && \
+  cd "${PKG}" && \
   ./install.sh
 ```
 
@@ -57,7 +65,27 @@ chmod +x install.sh
 ./install.sh
 ```
 
-`sha256sum -c SHA256SUMS` must report `OK` for the tarball. If it reports `FAILED` (or `No such file or directory`), the `&&` chain stops there and nothing is extracted or installed; delete the download and fetch both files again instead of extracting or installing it by hand. The checksum detects corrupted or incomplete downloads; it is not a cryptographic signature of the release.
+**What the signature check proves:** release tarballs are built and published only by this repository's [release workflow](.github/workflows/release.yml), which signs each one with a Sigstore-backed [GitHub artifact attestation](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations) (SLSA build provenance). `gh attestation verify` succeeds only if the tarball's exact SHA-256 digest was attested by `.github/workflows/release.yml` in `gautamchauhan/wd-unlocker` running for the tag `vX.Y.Z`, that is, only if the tarball was built by this repository's release workflow from the tagged commit (the workflow only builds tags whose commit is on `main`). A modified or substituted tarball fails. `SHA256SUMS` alone does not prove this: it is published on the same release page, so anyone able to replace the tarball could replace it too. The checksum only detects corrupted or incomplete downloads.
+
+Attestations exist only for releases built by the release workflow, starting with the first release published after it was added. A release published before then has no attestation and no `.sigstore.json` bundle, so `gh attestation verify` fails for it, and at most it has a `SHA256SUMS` checksum, which only detects corrupted downloads. No earlier GitHub Release ships a prebuilt tarball (v0.2.0 and older are source-only), so install those from a source checkout.
+
+The command above fetches the attestation through the GitHub API, so `gh` must be logged in (`gh auth login`, or a token in `GH_TOKEN`); if it is not, `gh` exits with an error and the chain stops before anything is extracted. It needs [GitHub CLI](https://cli.github.com/) 2.102.0 or newer, because older releases match `--signer-workflow` and `--source-ref` too loosely (many distribution packages are older, so check `gh --version`). To verify without a GitHub login, also download `wd-unlocker-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz.sigstore.json` from the same release and add `--bundle`, which checks that attestation bundle instead of querying GitHub (it still downloads Sigstore's public trust root; for fully offline verification see [GitHub's offline verification guide](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/verify-attestations-offline)):
+
+```bash
+VERSION=X.Y.Z
+PKG="wd-unlocker-v${VERSION}-x86_64-unknown-linux-gnu"
+gh attestation verify "${PKG}.tar.gz" \
+    --bundle "${PKG}.tar.gz.sigstore.json" \
+    --repo gautamchauhan/wd-unlocker \
+    --signer-workflow gautamchauhan/wd-unlocker/.github/workflows/release.yml \
+    --source-ref "refs/tags/v${VERSION}" && \
+  sha256sum -c SHA256SUMS && \
+  tar -xzf "${PKG}.tar.gz" && \
+  cd "${PKG}" && \
+  ./install.sh
+```
+
+If `gh attestation verify` reports an error, or `sha256sum -c SHA256SUMS` reports `FAILED` (or `No such file or directory`), the `&&` chain stops there and nothing is extracted or installed; delete the download and fetch the files again instead of extracting or installing it by hand. If verification still fails on a fresh download, do not install it, and please report it privately (see [SECURITY.md](SECURITY.md)).
 
 `./install.sh` automatically builds from source when `Cargo.toml` is present and installs the bundled prebuilt binaries in release tarballs (you can also pass `--prebuilt` or `--from-source` explicitly).
 
