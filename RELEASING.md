@@ -67,7 +67,7 @@ tar -C dist -czf dist/wd-unlocker-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz \
 (cd dist && sha256sum wd-unlocker-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz > SHA256SUMS)
 ```
 
-Smoke-check the packaged tarball exactly as users will receive it: verify the checksum, extract it into a fresh directory, and confirm the layout that `install.sh --prebuilt` expects. Every step runs inside a `set -e` subshell, so a failed checksum (or any failed check) stops the block before `Tarball smoke check passed` is printed; the temporary directory is removed either way:
+Smoke-check the packaged tarball exactly as users will receive it: verify the checksum, extract it into a fresh directory, and confirm the layout that `install.sh --prebuilt` expects. The checksum, the extraction, and every check run inside a `set -e` subshell, so a failed checksum (or any failed check) stops the block before `Tarball smoke check passed` is printed; the temporary directory is created before the subshell and removed after it either way:
 
 ```bash
 SMOKE_DIR="$(mktemp -d)"
