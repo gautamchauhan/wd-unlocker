@@ -99,6 +99,8 @@ struct FieldState {
     scroll_x: f32,
     /// When the text or cursor last changed, so the cursor blink restarts visible.
     last_activity: f64,
+    /// Whether the field had keyboard focus in the previous frame.
+    had_focus: bool,
 }
 
 impl FieldState {
@@ -169,7 +171,8 @@ impl egui::Widget for PasswordField<'_> {
         } = self;
 
         let row_height = ui.fonts(|f| f.row_height(&font));
-        let (_, rect) = ui.allocate_space(Vec2::new(desired_width, row_height + 2.0 * MARGIN.y));
+        let width = desired_width.min(ui.available_width());
+        let (_, rect) = ui.allocate_space(Vec2::new(width, row_height + 2.0 * MARGIN.y));
         let sense = if interactive {
             Sense::click_and_drag()
         } else {
@@ -196,7 +199,7 @@ impl egui::Widget for PasswordField<'_> {
         if interactive {
             response = response.on_hover_cursor(CursorIcon::Text);
             if response.is_pointer_button_down_on() {
-                if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                if let Some(pos) = response.interact_pointer_pos() {
                     let x = pos.x - text_rect.left() + state.scroll_x;
                     let index = ui.fonts(|f| metrics.index_at(f, input.as_str(), x));
                     let press_started = ui.input(|i| i.pointer.any_pressed());
@@ -227,8 +230,14 @@ impl egui::Widget for PasswordField<'_> {
                     },
                 );
             });
-            if response.gained_focus() && !response.is_pointer_button_down_on() {
-                state.move_to(len, false);
+            // egui's `gained_focus()` misses focus that arrives between frames (Tab,
+            // `request_focus`), so track it here.
+            if !state.had_focus {
+                // Restart the blink so the cursor is visible right away.
+                state.last_activity = now;
+                if !response.is_pointer_button_down_on() {
+                    state.move_to(len, false);
+                }
             }
 
             let mut submit = false;
@@ -354,6 +363,7 @@ impl egui::Widget for PasswordField<'_> {
             }
         }
 
+        state.had_focus = has_focus;
         ui.data_mut(|d| d.insert_temp(id, state));
         response.widget_info(|| WidgetInfo::labeled(WidgetType::TextEdit, interactive, ""));
         response
@@ -483,6 +493,7 @@ mod tests {
 
     struct FrameResult {
         rect: Rect,
+        available_width: f32,
         has_focus: bool,
         lost_focus: bool,
         enter_pressed: bool,
@@ -542,6 +553,7 @@ mod tests {
             let mut result = None;
             let output = ctx.run(raw, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
+                    let available_width = ui.available_width();
                     let response = ui.add(
                         PasswordField::new(input, field_id())
                             .reveal(*reveal)
@@ -550,6 +562,7 @@ mod tests {
                             .hint_text("Enter password"),
                     );
                     result = Some((
+                        available_width,
                         response.rect,
                         response.has_focus(),
                         response.lost_focus(),
@@ -558,10 +571,11 @@ mod tests {
                     ));
                 });
             });
-            let (rect, has_focus, lost_focus, enter_pressed, changed) =
+            let (available_width, rect, has_focus, lost_focus, enter_pressed, changed) =
                 result.expect("field was drawn");
             FrameResult {
                 rect,
+                available_width,
                 has_focus,
                 lost_focus,
                 enter_pressed,
@@ -835,6 +849,49 @@ mod tests {
         }
         field.type_text("new");
         assert_eq!(field.text(), "new");
+    }
+
+    #[test]
+    fn field_never_grows_wider_than_the_space_available() {
+        let mut field = Field::new();
+        field.width = 1000.0;
+        let frame = field.frame(vec![]);
+        assert!(
+            frame.rect.width() <= frame.available_width,
+            "{} > {}",
+            frame.rect.width(),
+            frame.available_width
+        );
+    }
+
+    #[test]
+    fn cursor_shows_as_soon_as_the_field_gains_focus() {
+        fn cursor_drawn(output: &egui::FullOutput) -> bool {
+            output
+                .shapes
+                .iter()
+                .any(|clipped| matches!(clipped.shape, egui::Shape::LineSegment { .. }))
+        }
+        // Pick a time in the "off" half of a blink cycle counted from time zero, so the
+        // cursor only shows if gaining focus restarts the blink.
+        let mut field = Field::new();
+        field.time = 10.3; // frames at 10.5 and then 10.7: 0.7 s into a 1 s cycle
+        field.frame(vec![]);
+        field.ctx.memory_mut(|m| m.request_focus(field_id()));
+        let frame = field.frame(vec![]);
+        assert!(frame.has_focus);
+        assert!(cursor_drawn(&frame.output));
+    }
+
+    #[test]
+    fn keyboard_focus_puts_the_cursor_after_existing_text() {
+        let mut field = Field::new();
+        field.input.replace_with("abcd");
+        field.frame(vec![]);
+        field.ctx.memory_mut(|m| m.request_focus(field_id()));
+        field.frame(vec![]);
+        field.type_text("!");
+        assert_eq!(field.text(), "abcd!");
     }
 
     #[test]
