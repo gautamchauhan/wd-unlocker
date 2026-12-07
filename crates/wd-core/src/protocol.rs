@@ -235,7 +235,7 @@ pub enum ProtocolError {
     #[error("Password hint is too long (maximum {MAX_HINT_UTF16_UNITS} UTF-16 code units)")]
     HintTooLong,
 
-    #[error("Password hint cannot contain NUL characters")]
+    #[error("Password hint cannot contain control or text-direction characters")]
     InvalidHint,
 
     #[error("Drive already has a password lock configured; use change-password or disable-password instead")]
@@ -340,7 +340,20 @@ pub fn parse_hsb1(sector: &[u8; BLOCK_SIZE]) -> Result<Hsb1Info, ProtocolError> 
     let hint = if hint_trimmed.is_empty() {
         None
     } else {
-        Some(hint_trimmed.to_string())
+        // Hints written by other tools are not validated: neutralize unsafe characters so
+        // they cannot reach a terminal or the GUI as control sequences.
+        Some(
+            hint_trimmed
+                .chars()
+                .map(|c| {
+                    if is_unsafe_hint_char(c) {
+                        '\u{fffd}'
+                    } else {
+                        c
+                    }
+                })
+                .collect(),
+        )
     };
 
     Ok(Hsb1Info {
@@ -348,6 +361,17 @@ pub fn parse_hsb1(sector: &[u8; BLOCK_SIZE]) -> Result<Hsb1Info, ProtocolError> 
         salt_utf16,
         hint,
     })
+}
+
+/// Characters a password hint must not contain: control characters (which can drive a
+/// terminal or break the GUI layout) and Unicode bidirectional formatting characters (which
+/// can visually reorder the displayed text).
+fn is_unsafe_hint_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        )
 }
 
 pub fn normalize_and_validate_hint(hint: Option<&str>) -> Result<Option<String>, ProtocolError> {
@@ -358,7 +382,7 @@ pub fn normalize_and_validate_hint(hint: Option<&str>) -> Result<Option<String>,
     if trimmed.is_empty() {
         return Ok(None);
     }
-    if trimmed.contains('\0') {
+    if trimmed.chars().any(is_unsafe_hint_char) {
         return Err(ProtocolError::InvalidHint);
     }
     if trimmed.encode_utf16().count() > MAX_HINT_UTF16_UNITS {
@@ -974,6 +998,46 @@ mod tests {
         assert_eq!(
             to_hex(&*h2),
             "582d610e7d7fd3d32522cff344164e2135d91743781444beb13cb3b6295aa6df"
+        );
+    }
+
+    #[test]
+    fn normalize_and_validate_hint_rejects_control_and_bidi_characters() {
+        for bad in [
+            "line\nbreak",
+            "tab\there",
+            "esc\u{1b}seq",
+            "del\u{7f}char",
+            "c1\u{9b}csi",
+            "rlo\u{202e}override",
+            "isolate\u{2066}x",
+            "mark\u{200f}x",
+        ] {
+            assert!(
+                matches!(
+                    normalize_and_validate_hint(Some(bad)),
+                    Err(ProtocolError::InvalidHint)
+                ),
+                "{bad:?} should be rejected"
+            );
+        }
+        // Ordinary Unicode text and surrounding whitespace (trimmed) are still accepted.
+        assert_eq!(
+            normalize_and_validate_hint(Some("  Caf\u{e9} \u{2615} \u{65e5}\u{672c}  \n"))
+                .unwrap()
+                .as_deref(),
+            Some("Caf\u{e9} \u{2615} \u{65e5}\u{672c}")
+        );
+    }
+
+    #[test]
+    fn parse_hsb1_replaces_control_and_bidi_characters_in_stored_hints() {
+        // Hints written by other tools are not validated; neutralize them on read.
+        let sector = build_valid_hsb1(1000, "WDC.", Some("a\u{1b}b\nc\u{202e}d\u{9b}e"));
+        let info = parse_hsb1(&sector).unwrap();
+        assert_eq!(
+            info.hint.as_deref(),
+            Some("a\u{fffd}b\u{fffd}c\u{fffd}d\u{fffd}e")
         );
     }
 
