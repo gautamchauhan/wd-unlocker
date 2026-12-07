@@ -1,9 +1,11 @@
 name: Release
 
-# Pushing a v* tag on a commit on main builds, packages, attests, and publishes
-# a GitHub Release. Pull requests that change this workflow, the packaging
-# script, Cargo.toml, or Cargo.lock (such as release PRs that bump the version)
-# run the build job only, as a dry run that never attests or publishes anything.
+# Pushing a v* tag on a commit on main builds and packages a release, then
+# waits for approval in the protected `release` environment before attesting
+# and publishing it as a GitHub Release. Pull requests that change this
+# workflow, the packaging script, Cargo.toml, or Cargo.lock (such as release
+# PRs that bump the version) run the build job only, as a dry run that never
+# attests or publishes anything.
 on:
   push:
     tags:
@@ -121,6 +123,10 @@ jobs:
     name: Attest & publish GitHub Release
     needs: build
     if: github.event_name == 'push' && github.ref_type == 'tag'
+    # The protected `release` environment accepts only v* tags and waits for a
+    # required reviewer to approve before this job gets its signing and release
+    # permissions (see "Release Protection" in RELEASING.md).
+    environment: release
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     # Runs no repository code: only pinned actions, sha256sum, and gh.
