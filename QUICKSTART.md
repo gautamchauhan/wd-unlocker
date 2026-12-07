@@ -15,7 +15,7 @@
    ```bash
    wd-unlocker
    ```
-   Or search for **"WD Disk Unlocker"** in your applications menu.
+   Or search for **"Disk Unlocker for Western Digital"** in your applications menu.
 
 4. **Unlock your disk:**
    - Connect your WD My Passport or My Book drive (click **Refresh** if needed)
