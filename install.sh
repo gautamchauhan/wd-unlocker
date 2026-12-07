@@ -111,6 +111,20 @@ validate_binary() {
     fi
 }
 
+resolve_cargo_target_dir() {
+    # Ask Cargo where it places build artifacts so CARGO_TARGET_DIR,
+    # CARGO_BUILD_TARGET_DIR, and `build.target-dir` in .cargo/config.toml are honored.
+    local metadata target_dir
+    metadata="$(cd "$SCRIPT_DIR" && cargo metadata --no-deps --format-version 1)" || return 1
+    # Paths containing '"' or '\' are JSON-escaped by cargo; reject them rather than mis-parse.
+    target_dir="$(printf '%s\n' "$metadata" \
+        | sed -n 's/.*"target_directory":"\([^"\\]*\)".*/\1/p' | head -n 1)"
+    case "$target_dir" in
+        /*) printf '%s\n' "$target_dir" ;;
+        *) return 1 ;;
+    esac
+}
+
 if [ "$INSTALL_MODE" = "auto" ]; then
     if [ -f "$SCRIPT_DIR/Cargo.toml" ]; then
         INSTALL_MODE="source"
@@ -130,8 +144,12 @@ if [ "$INSTALL_MODE" = "source" ]; then
         echo "  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh" >&2
         exit 1
     fi
-    BIN_MAIN="$SCRIPT_DIR/target/release/wd-unlocker"
-    BIN_HELPER="$SCRIPT_DIR/target/release/wd-unlocker-helper"
+    if ! CARGO_TARGET_ROOT="$(resolve_cargo_target_dir)"; then
+        echo "Error: Could not determine the Cargo target directory via 'cargo metadata'." >&2
+        exit 1
+    fi
+    BIN_MAIN="$CARGO_TARGET_ROOT/release/wd-unlocker"
+    BIN_HELPER="$CARGO_TARGET_ROOT/release/wd-unlocker-helper"
 else
     BIN_MAIN="$SCRIPT_DIR/wd-unlocker"
     BIN_HELPER="$SCRIPT_DIR/wd-unlocker-helper"
