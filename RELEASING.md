@@ -67,6 +67,39 @@ tar -C dist -czf dist/wd-unlocker-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz \
 (cd dist && sha256sum wd-unlocker-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz > SHA256SUMS)
 ```
 
+Smoke-check the packaged tarball exactly as users will receive it: verify the checksum, extract it into a fresh directory, and confirm the layout that `install.sh --prebuilt` expects:
+
+```bash
+(cd dist && sha256sum -c SHA256SUMS)
+SMOKE_DIR="$(mktemp -d)"
+tar -C "$SMOKE_DIR" -xzf dist/wd-unlocker-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz
+(
+  set -e
+  cd "$SMOKE_DIR/wd-unlocker-vX.Y.Z-x86_64-unknown-linux-gnu"
+  for f in wd-unlocker wd-unlocker-helper install.sh uninstall.sh; do
+    test -x "$f" || { echo "missing or not executable: $f"; exit 1; }
+  done
+  for f in README.md LICENSE udev/70-wd-unlocker.rules; do
+    test -f "$f" || { echo "missing: $f"; exit 1; }
+  done
+  for size in 16x16 24x24 32x32 48x48 64x64 128x128 256x256 512x512; do
+    test -f "assets/icons/hicolor/$size/apps/wd-unlocker.png" || { echo "missing icon: $size"; exit 1; }
+  done
+  for f in wd-unlocker wd-unlocker-helper; do
+    test "$(head -c 4 "$f" | od -An -tx1 | tr -d ' \n')" = "7f454c46" || { echo "not an ELF binary: $f"; exit 1; }
+  done
+  ./install.sh --help >/dev/null
+  ./wd-unlocker --help >/dev/null
+  if ldd ./wd-unlocker-helper | grep -iE 'x11|wayland|gl|gtk|dbus|python'; then
+    echo "wd-unlocker-helper links GUI/D-Bus libraries"; exit 1
+  fi
+  echo "Tarball smoke check passed"
+)
+rm -rf "$SMOKE_DIR"
+```
+
+Do not publish the release unless the checksum reports `OK` and the smoke check prints `Tarball smoke check passed`.
+
 ## 4. Publish the GitHub Release
 
 Create the GitHub Release from the tag, attaching the tarball and `SHA256SUMS`, with release notes matching `CHANGELOG.md`:
