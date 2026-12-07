@@ -5,6 +5,9 @@ mod single_instance;
 mod theme;
 mod udisks;
 
+#[cfg(test)]
+mod residue_tests;
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 

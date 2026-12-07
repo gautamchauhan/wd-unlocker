@@ -5,7 +5,6 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use eframe::egui::TextBuffer as _;
 use eframe::egui::{
     self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Pos2, Rect,
     RichText, Sense, Stroke, StrokeKind, Vec2,
@@ -700,13 +699,9 @@ impl WdUnlockerApp {
         self.drives.get(self.selected_idx)
     }
 
-    fn clear_password(&mut self, ctx: &egui::Context) {
+    fn clear_password(&mut self) {
         self.password.zeroize();
         self.show_password = false;
-        let pw_id = egui::Id::new(PW_INPUT_ID_KEY);
-        ctx.memory_mut(|m| {
-            m.data.remove::<egui::text_edit::TextEditState>(pw_id);
-        });
     }
 
     fn clear_panel_secrets(&mut self, ctx: &egui::Context) {
@@ -718,12 +713,6 @@ impl WdUnlockerApp {
         self.show_new_password = false;
         self.focus_panel_input_next_frame = false;
         ctx.memory_mut(|m| {
-            m.data
-                .remove::<egui::text_edit::TextEditState>(egui::Id::new(CURRENT_PW_INPUT_ID_KEY));
-            m.data
-                .remove::<egui::text_edit::TextEditState>(egui::Id::new(NEW_PW_INPUT_ID_KEY));
-            m.data
-                .remove::<egui::text_edit::TextEditState>(egui::Id::new(CONFIRM_PW_INPUT_ID_KEY));
             m.data
                 .remove::<egui::text_edit::TextEditState>(egui::Id::new(HINT_INPUT_ID_KEY));
         });
@@ -1165,14 +1154,14 @@ impl WdUnlockerApp {
                     });
                     match sel_state {
                         Some((true, _, _, has_ready_vol)) => {
-                            self.clear_password(ctx);
+                            self.clear_password();
                             if has_ready_vol {
                                 self.post_unlock_polls.clear();
                             }
                             self.hide_form_until_unlocked = false;
                         }
                         Some((_, true, _, _)) => {
-                            self.clear_password(ctx);
+                            self.clear_password();
                             self.hide_form_until_unlocked = false;
                         }
                         Some((_, _, true, _)) => {
@@ -1181,10 +1170,10 @@ impl WdUnlockerApp {
                             }
                         }
                         Some(_) => {
-                            self.clear_password(ctx);
+                            self.clear_password();
                         }
                         None => {
-                            self.clear_password(ctx);
+                            self.clear_password();
                             self.post_unlock_polls.clear();
                             self.hide_form_until_unlocked = false;
                         }
@@ -1195,7 +1184,7 @@ impl WdUnlockerApp {
                         .map(|d| d.drive.block_device.clone());
                     let target_changed = prev_block != new_block;
                     if target_changed {
-                        self.clear_password(ctx);
+                        self.clear_password();
                         self.close_panel(ctx);
                     }
 
@@ -1229,7 +1218,7 @@ impl WdUnlockerApp {
 
                     match result {
                         Ok(UnlockOutcome::Unlocked) => {
-                            self.clear_password(ctx);
+                            self.clear_password();
                             self.hide_form_until_unlocked = true;
                             if let Some(warn) = rescan_warning {
                                 self.status_banner = Some((
@@ -1250,7 +1239,7 @@ impl WdUnlockerApp {
                             self.start_refresh(ctx, false);
                         }
                         Ok(UnlockOutcome::AlreadyUnlocked) => {
-                            self.clear_password(ctx);
+                            self.clear_password();
                             self.status_banner = Some((
                                 StatusTone::Success,
                                 "Drive is already unlocked.".to_string(),
@@ -1264,7 +1253,7 @@ impl WdUnlockerApp {
                                     ("Incorrect password. Please try again.".to_string(), false)
                                 }
                                 ErrorKind::UnlockBlocked => {
-                                    self.clear_password(ctx);
+                                    self.clear_password();
                                     (
                                         "Too many failed attempts. Unplug and reconnect the drive."
                                             .to_string(),
@@ -1367,11 +1356,6 @@ impl WdUnlockerApp {
                             let (msg, should_refresh) = match err.kind {
                                 ErrorKind::WrongPassword => {
                                     self.current_password.zeroize();
-                                    ctx.memory_mut(|m| {
-                                        m.data.remove::<egui::text_edit::TextEditState>(
-                                            egui::Id::new(CURRENT_PW_INPUT_ID_KEY),
-                                        );
-                                    });
                                     self.focus_panel_input_next_frame = true;
                                     (
                                         "Incorrect current password. Please try again.".to_string(),
@@ -1443,11 +1427,6 @@ impl WdUnlockerApp {
                             let (msg, should_refresh) = match err.kind {
                                 ErrorKind::WrongPassword => {
                                     self.current_password.zeroize();
-                                    ctx.memory_mut(|m| {
-                                        m.data.remove::<egui::text_edit::TextEditState>(
-                                            egui::Id::new(CURRENT_PW_INPUT_ID_KEY),
-                                        );
-                                    });
                                     self.focus_panel_input_next_frame = true;
                                     (
                                         "Incorrect current password. Please try again.".to_string(),
@@ -2604,7 +2583,7 @@ impl eframe::App for WdUnlockerApp {
                         },
                     );
                     if drive_changed {
-                        self.clear_password(ctx);
+                        self.clear_password();
                         self.close_panel(ctx);
                         self.post_unlock_polls.clear();
                         self.status_banner = None;
@@ -2962,10 +2941,8 @@ impl eframe::App for WdUnlockerApp {
                                     |ui| {
                                         let edit_w = (ui.available_width() - 34.0).max(120.0);
                                         let resp = ui.add(
-                                            egui::TextEdit::singleline(&mut self.new_password)
-                                                .id(new_pw_id)
-                                                .frame(false)
-                                                .password(!self.show_new_password)
+                                            self.new_password.field(new_pw_id)
+                                                .reveal(self.show_new_password)
                                                 .font(regular_font(13.5))
                                                 .hint_text(
                                                     RichText::new("Enter new disk password")
@@ -3061,10 +3038,8 @@ impl eframe::App for WdUnlockerApp {
                                     |ui| {
                                         let edit_w = (ui.available_width() - 4.0).max(120.0);
                                         let resp = ui.add(
-                                            egui::TextEdit::singleline(&mut self.confirm_password)
-                                                .id(confirm_id)
-                                                .frame(false)
-                                                .password(!self.show_new_password)
+                                            self.confirm_password.field(confirm_id)
+                                                .reveal(self.show_new_password)
                                                 .font(regular_font(13.5))
                                                 .hint_text(
                                                     RichText::new("Re-enter new disk password")
@@ -3256,10 +3231,8 @@ impl eframe::App for WdUnlockerApp {
                                     |ui| {
                                         let edit_w = (ui.available_width() - 32.0).max(120.0);
                                         let resp = ui.add(
-                                            egui::TextEdit::singleline(&mut self.current_password)
-                                                .id(cur_pw_id)
-                                                .frame(false)
-                                                .password(!self.show_new_password)
+                                            self.current_password.field(cur_pw_id)
+                                                .reveal(self.show_new_password)
                                                 .font(regular_font(13.0))
                                                 .hint_text(
                                                     RichText::new("Enter current disk password")
@@ -3334,10 +3307,8 @@ impl eframe::App for WdUnlockerApp {
                                     |ui| {
                                         let edit_w = (ui.available_width() - 4.0).max(120.0);
                                         let resp = ui.add(
-                                            egui::TextEdit::singleline(&mut self.new_password)
-                                                .id(new_pw_id)
-                                                .frame(false)
-                                                .password(!self.show_new_password)
+                                            self.new_password.field(new_pw_id)
+                                                .reveal(self.show_new_password)
                                                 .font(regular_font(13.0))
                                                 .hint_text(
                                                     RichText::new("Enter new disk password")
@@ -3415,10 +3386,8 @@ impl eframe::App for WdUnlockerApp {
                                     |ui| {
                                         let edit_w = (ui.available_width() - 4.0).max(120.0);
                                         let resp = ui.add(
-                                            egui::TextEdit::singleline(&mut self.confirm_password)
-                                                .id(confirm_id)
-                                                .frame(false)
-                                                .password(!self.show_new_password)
+                                            self.confirm_password.field(confirm_id)
+                                                .reveal(self.show_new_password)
                                                 .font(regular_font(13.0))
                                                 .hint_text(
                                                     RichText::new("Re-enter new disk password")
@@ -3632,10 +3601,8 @@ impl eframe::App for WdUnlockerApp {
                                     |ui| {
                                         let edit_w = (ui.available_width() - 32.0).max(120.0);
                                         let resp = ui.add(
-                                            egui::TextEdit::singleline(&mut self.current_password)
-                                                .id(cur_pw_id)
-                                                .frame(false)
-                                                .password(!self.show_new_password)
+                                            self.current_password.field(cur_pw_id)
+                                                .reveal(self.show_new_password)
                                                 .font(regular_font(13.5))
                                                 .hint_text(
                                                     RichText::new(
@@ -3781,10 +3748,8 @@ impl eframe::App for WdUnlockerApp {
                                     egui::Layout::left_to_right(egui::Align::Center),
                                     |ui| {
                                         let edit_w = (ui.available_width() - 34.0).max(120.0);
-                                        let edit = egui::TextEdit::singleline(&mut self.password)
-                                            .id(input_id)
-                                            .frame(false)
-                                            .password(!self.show_password)
+                                        let edit = self.password.field(input_id)
+                                            .reveal(self.show_password)
                                             .font(regular_font(14.0))
                                             .hint_text(
                                                 RichText::new("Enter your WD disk password")
@@ -4341,25 +4306,35 @@ impl eframe::App for WdUnlockerApp {
             self.start_open_files(ctx, part_name);
         }
 
-        // Password fields refuse edits past MAX_PASSWORD_BYTES; tell the user why the paste
-        // or keystroke had no effect. Check every field so all flags are reset.
+        // Password fields refuse edits past MAX_PASSWORD_BYTES and pastes with line breaks;
+        // tell the user why the paste or keystroke had no effect. Check every field so all
+        // flags are reset.
         let rejected = [
             &mut self.password,
             &mut self.current_password,
             &mut self.new_password,
             &mut self.confirm_password,
         ]
-        .map(SecretInput::take_rejected_oversize);
-        if rejected.contains(&true) {
-            self.status_banner = Some((
-                StatusTone::Error,
-                format!("Password is too long (maximum {MAX_PASSWORD_BYTES} bytes)."),
-            ));
+        .map(SecretInput::take_rejected_edit);
+        if let Some(reason) = rejected.into_iter().flatten().next() {
+            use crate::secret_input::RejectedEdit;
+            let message = match reason {
+                RejectedEdit::TooLong => {
+                    format!("Password is too long (maximum {MAX_PASSWORD_BYTES} bytes).")
+                }
+                RejectedEdit::LineBreak => {
+                    "Pasted text has more than one line. Paste only the password.".to_string()
+                }
+            };
+            self.status_banner = Some((StatusTone::Error, message));
         }
 
         self.handle_screenshot_lifecycle(ctx);
     }
 }
+
+#[cfg(test)]
+mod app_residue_tests;
 
 const APP_ICON_PNG: &[u8] =
     include_bytes!("../../../assets/icons/hicolor/128x128/apps/wd-unlocker.png");

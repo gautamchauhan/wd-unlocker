@@ -26,7 +26,7 @@ A pure-Rust GUI and CLI application for unlocking hardware-encrypted Western Dig
 - **System theme aware** — handcrafted dark and light themes with a frameless Western Digital hardware UI on Wayland and X11
 - **Single-instance app** — launching the app again focuses and refreshes the existing window instead of opening duplicates
 - **One-click Open in Files** — detects volume label/filesystem via UDisks2 and mounts & opens the unlocked drive directly without root
-- **Memory-safe secret handling** — passwords and derived hashes are never written to temp files, passed via shell/argv, or left unzeroized in memory
+- **Memory-safe secret handling** — passwords and derived hashes are never written to temp files or passed via shell/argv, and are kept in zeroized buffers; the GUI's password fields edit one fixed buffer in place instead of using egui's `TextEdit`, which copies its text (keystroke and clipboard events from the desktop session are outside the app's control)
 
 ## Prerequisites
 
