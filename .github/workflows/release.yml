@@ -1,8 +1,9 @@
 name: Release
 
-# Pushing a v* tag builds, packages, attests, and publishes a GitHub Release.
-# Pull requests that change this workflow or the packaging script run the build
-# job only, as a dry run that never attests or publishes anything.
+# Pushing a v* tag on a commit on main builds, packages, attests, and publishes
+# a GitHub Release. Pull requests that change this workflow, the packaging
+# script, Cargo.toml, or Cargo.lock (such as release PRs that bump the version)
+# run the build job only, as a dry run that never attests or publishes anything.
 on:
   push:
     tags:
@@ -11,6 +12,8 @@ on:
     paths:
       - .github/workflows/release.yml
       - scripts/package-release.sh
+      - Cargo.toml
+      - Cargo.lock
 
 permissions:
   contents: read
@@ -39,9 +42,30 @@ jobs:
       version: ${{ steps.version.outputs.version }}
       tarball: ${{ steps.version.outputs.tarball }}
     steps:
+      # Full history, so the tagged commit can be checked against origin/main.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
+
+      - name: Check tagged commit is on main
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if ! git rev-parse --verify --quiet refs/remotes/origin/main >/dev/null; then
+            echo "::error::origin/main is not in the checkout, so the tagged commit cannot be checked."
+            exit 1
+          fi
+          if [ "$EVENT_NAME" != "push" ]; then
+            echo "Pull-request dry run: origin/main is available; the on-main check runs for tags only."
+            exit 0
+          fi
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main; then
+            echo "::error::Tag ${REF_NAME} points at ${GITHUB_SHA}, which is not on main. Create release tags on main only."
+            exit 1
+          fi
+          echo "Tag ${REF_NAME} points at ${GITHUB_SHA}, which is on main."
 
       - name: Install Rust toolchain
         run: |
@@ -111,7 +135,9 @@ jobs:
           name: release-dist
           path: dist
 
-      - name: Verify checksum
+      # Both files come from the same build artifact, so this only detects
+      # corruption in transfer between the jobs. It is not tamper protection.
+      - name: Check for transfer corruption
         working-directory: dist
         run: sha256sum -c SHA256SUMS
 
@@ -124,6 +150,7 @@ jobs:
       - name: Verify attestation as users will
         env:
           BUNDLE_PATH: ${{ steps.attest.outputs.bundle-path }}
+          GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           TARBALL: ${{ needs.build.outputs.tarball }}
           VERSION: ${{ needs.build.outputs.version }}
@@ -143,12 +170,19 @@ jobs:
           REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
           TARBALL: ${{ needs.build.outputs.tarball }}
+          VERSION: ${{ needs.build.outputs.version }}
         run: |
+          # A pre-release version (for example 0.4.0-rc.1) must not become "Latest".
+          prerelease=()
+          if [[ "$VERSION" == *-* ]]; then
+            prerelease=(--prerelease)
+          fi
           gh release create "$TAG" \
             --repo "$REPO" \
             --verify-tag \
             --title "$TAG" \
             --notes-file dist/release-notes.md \
+            "${prerelease[@]}" \
             "dist/${TARBALL}" \
             dist/SHA256SUMS \
             "dist/${TARBALL}.sigstore.json"

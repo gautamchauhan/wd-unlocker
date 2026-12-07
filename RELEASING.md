@@ -61,11 +61,11 @@ The local `dist/` is only for checking. Never upload it; remove it when done:
 rm -rf dist
 ```
 
-The `Release` workflow also runs this dry run, without attesting or publishing anything, on pull requests that change `.github/workflows/release.yml` or `scripts/package-release.sh`.
+The `Release` workflow also runs this dry run, without attesting or publishing anything, on pull requests that change `.github/workflows/release.yml`, `scripts/package-release.sh`, `Cargo.toml`, or `Cargo.lock`, so the release PR that bumps the version gets one too.
 
 ## 4. Tag and Watch the Release Workflow
 
-Create an annotated tag on the merged commit and push it:
+Create an annotated tag on the merged commit on `main` and push it. The workflow refuses to build a tag whose commit is not on `main`:
 
 ```bash
 git tag -a vX.Y.Z -m "Release vX.Y.Z"
@@ -74,8 +74,8 @@ git push origin vX.Y.Z
 
 Pushing the tag starts the `Release` workflow:
 
-1. **Build, package & smoke-check** (read-only token): fails unless the tag is exactly `v` followed by the `[workspace.package]` version, runs `cargo test --workspace`, then runs `scripts/package-release.sh`.
-2. **Attest & publish GitHub Release**: signs the tarball with a Sigstore-backed GitHub build provenance attestation (`actions/attest`), verifies the resulting bundle with `gh attestation verify`, and creates the GitHub Release `vX.Y.Z` with the `CHANGELOG.md` section as its notes, attaching the tarball, `SHA256SUMS`, and the attestation bundle `wd-unlocker-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz.sigstore.json`.
+1. **Build, package & smoke-check** (read-only token): fails unless the tagged commit is on `main` and the tag is exactly `v` followed by the `[workspace.package]` version, runs `cargo test --workspace`, then runs `scripts/package-release.sh`.
+2. **Attest & publish GitHub Release**: signs the tarball with a Sigstore-backed GitHub build provenance attestation (`actions/attest`), verifies the resulting bundle with `gh attestation verify`, and creates the GitHub Release `vX.Y.Z` with the `CHANGELOG.md` section as its notes, attaching the tarball, `SHA256SUMS`, and the attestation bundle `wd-unlocker-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz.sigstore.json`. A version with a pre-release suffix (for example `vX.Y.Z-rc.1`, which needs its own `## [X.Y.Z-rc.1]` section in `CHANGELOG.md`) is published as a GitHub pre-release, so it never becomes the latest release.
 
 Find the run (it can take a few seconds to appear) and watch it until it finishes:
 
