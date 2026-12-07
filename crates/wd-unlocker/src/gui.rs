@@ -2070,11 +2070,14 @@ fn draw_status_pill(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
         });
 }
 
+/// Horizontal padding inside [`draw_mono_chip`], also used to measure chips before drawing.
+const MONO_CHIP_PAD_X: i8 = 6;
+
 fn draw_mono_chip(ui: &mut egui::Ui, text: &str, palette: &WdPalette) {
     egui::Frame::NONE
         .fill(palette.chip_bg)
         .corner_radius(CornerRadius::same(4))
-        .inner_margin(egui::Margin::symmetric(6, 2))
+        .inner_margin(egui::Margin::symmetric(MONO_CHIP_PAD_X, 2))
         .show(ui, |ui| {
             ui.label(
                 RichText::new(text)
@@ -2172,14 +2175,21 @@ fn filled_action_button(
         Color32::from_rgb(112, 132, 156)
     };
 
+    // Never paint past the button: elide labels that do not fit and show them in full on hover.
+    let (shown_label, label_elided) = elide_text_to_width(
+        ui.ctx(),
+        label,
+        bold_font(13.5),
+        action_button_text_width(width, icon.is_some()),
+    );
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_string(), bold_font(13.5), text_color);
+        .layout_no_wrap(shown_label, bold_font(13.5), text_color);
     let text_size = galley.size();
 
     if let Some(btn_icon) = icon {
-        let icon_w = 15.0_f32;
-        let gap = 8.0_f32;
+        let icon_w = BUTTON_ICON_W;
+        let gap = BUTTON_ICON_GAP;
         let group_w = icon_w + gap + text_size.x;
         let start_x = rect.center().x - group_w * 0.5;
         paint_button_icon(
@@ -2204,7 +2214,55 @@ fn filled_action_button(
         );
     }
 
-    resp
+    if label_elided {
+        resp.on_hover_text(label)
+    } else {
+        resp
+    }
+}
+
+const BUTTON_ICON_W: f32 = 15.0;
+const BUTTON_ICON_GAP: f32 = 8.0;
+const BUTTON_TEXT_INSET: f32 = 14.0;
+
+/// Widest label a filled action button of `button_width` shows without eliding it.
+fn action_button_text_width(button_width: f32, has_icon: bool) -> f32 {
+    let icon_w = if has_icon {
+        BUTTON_ICON_W + BUTTON_ICON_GAP
+    } else {
+        0.0
+    };
+    (button_width - 2.0 * BUTTON_TEXT_INSET - icon_w).max(0.0)
+}
+
+fn text_width(ctx: &egui::Context, text: &str, font: FontId) -> f32 {
+    ctx.fonts(|f| {
+        f.layout_no_wrap(text.to_owned(), font, Color32::WHITE)
+            .size()
+            .x
+    })
+}
+
+/// Shorten `text` with a trailing `…` so it fits within `max_width` when laid out in `font`.
+/// Returns the text to display and whether it was shortened.
+fn elide_text_to_width(
+    ctx: &egui::Context,
+    text: &str,
+    font: FontId,
+    max_width: f32,
+) -> (String, bool) {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, Color32::WHITE);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_width.max(0.0));
+    let galley = ctx.fonts(|f| f.layout_job(job));
+    if !galley.elided {
+        return (text.to_owned(), false);
+    }
+    let shown = galley
+        .rows
+        .iter()
+        .flat_map(|row| row.glyphs.iter().map(|glyph| glyph.chr))
+        .collect();
+    (shown, true)
 }
 
 fn primary_wd_button(
@@ -2727,23 +2785,48 @@ impl eframe::App for WdUnlockerApp {
                                                         .label
                                                         .as_deref()
                                                         .unwrap_or(vol.part_name.as_str());
-                                                    ui.label(
-                                                        RichText::new(vol_name)
-                                                            .font(bold_font(12.0))
-                                                            .color(palette.text_primary),
-                                                    );
-                                                    if let Some(ref fs) = vol.fs_type {
-                                                        draw_mono_chip(
-                                                            ui,
-                                                            &fs.to_ascii_uppercase(),
-                                                            &palette,
-                                                        );
-                                                    }
+                                                    let fs_chip = vol
+                                                        .fs_type
+                                                        .as_deref()
+                                                        .map(str::to_ascii_uppercase);
                                                     let state_txt = if vol.mount_point.is_some() {
                                                         "Mounted"
                                                     } else {
                                                         "Ready in Files"
                                                     };
+                                                    // Reserve room for the FS chip and status so a
+                                                    // long label is elided instead of pushing them
+                                                    // past the card edge.
+                                                    let gap = ui.spacing().item_spacing.x;
+                                                    let mut trailing_w = gap
+                                                        + text_width(
+                                                            ui.ctx(),
+                                                            state_txt,
+                                                            regular_font(11.5),
+                                                        );
+                                                    if let Some(ref fs) = fs_chip {
+                                                        trailing_w += gap
+                                                            + text_width(ui.ctx(), fs, mono_font(10.8))
+                                                            + 2.0 * f32::from(MONO_CHIP_PAD_X);
+                                                    }
+                                                    let (shown_name, name_elided) =
+                                                        elide_text_to_width(
+                                                            ui.ctx(),
+                                                            vol_name,
+                                                            bold_font(12.0),
+                                                            ui.available_width() - trailing_w - 1.0,
+                                                        );
+                                                    let name_resp = ui.label(
+                                                        RichText::new(shown_name)
+                                                            .font(bold_font(12.0))
+                                                            .color(palette.text_primary),
+                                                    );
+                                                    if name_elided {
+                                                        name_resp.on_hover_text(vol_name);
+                                                    }
+                                                    if let Some(ref fs) = fs_chip {
+                                                        draw_mono_chip(ui, fs, &palette);
+                                                    }
                                                     ui.label(
                                                         RichText::new(state_txt)
                                                             .font(regular_font(11.5))
@@ -3785,27 +3868,45 @@ impl eframe::App for WdUnlockerApp {
                             body_ui.add_space(12.0);
                             let full_w = body_ui.available_width();
                             if let Some(ref vol) = entry.volume {
-                                let open_label = match vol.label.as_deref() {
-                                    Some(lbl) => format!("Open {lbl} in Files"),
-                                    None => "Open in Files".to_string(),
+                                let close_w = 108.0;
+                                let open_w = (full_w - close_w - 10.0).max(160.0);
+                                // Elide just the volume label so "Open … in Files" stays readable.
+                                let (open_label, open_label_full) = match vol.label.as_deref() {
+                                    Some(lbl) => {
+                                        let label_max_w = action_button_text_width(open_w, true)
+                                            - text_width(ctx, "Open  in Files", bold_font(13.5))
+                                            - 2.0;
+                                        let (shown, elided) = elide_text_to_width(
+                                            ctx,
+                                            lbl,
+                                            bold_font(13.5),
+                                            label_max_w,
+                                        );
+                                        (
+                                            format!("Open {shown} in Files"),
+                                            elided.then(|| format!("Open {lbl} in Files")),
+                                        )
+                                    }
+                                    None => ("Open in Files".to_string(), None),
                                 };
                                 body_ui.allocate_ui_with_layout(
                                     Vec2::new(full_w, 40.0),
                                     egui::Layout::left_to_right(egui::Align::Center),
                                     |ui| {
                                         ui.spacing_mut().item_spacing.x = 10.0;
-                                        let close_w = 108.0;
-                                        let open_w = (full_w - close_w - 10.0).max(160.0);
-                                        if primary_wd_button(
+                                        let open_resp = primary_wd_button(
                                             ui,
                                             &open_label,
                                             Some(ButtonIcon::Folder),
                                             !self.busy,
                                             open_w,
                                             &palette,
-                                        )
-                                        .clicked()
-                                        {
+                                        );
+                                        let open_resp = match open_label_full {
+                                            Some(ref full) => open_resp.on_hover_text(full),
+                                            None => open_resp,
+                                        };
+                                        if open_resp.clicked() {
                                             submit_open_part = Some(vol.part_name.clone());
                                         }
                                         if secondary_button(ui, "Done", true, close_w, &palette)
@@ -4302,5 +4403,44 @@ mod tests {
         // Center pixel inside the icon should be opaque
         let center_idx = (64 * 128 + 64) * 4;
         assert_eq!(icon.rgba[center_idx + 3], 255);
+    }
+
+    fn in_frame<R>(f: impl FnOnce(&egui::Context) -> R) -> R {
+        let ctx = egui::Context::default();
+        let mut f = Some(f);
+        let mut out = None;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            if let Some(f) = f.take() {
+                out = Some(f(ctx));
+            }
+        });
+        out.expect("frame ran")
+    }
+
+    #[test]
+    fn elide_text_to_width_keeps_text_that_fits() {
+        in_frame(|ctx| {
+            let font = FontId::proportional(12.0);
+            let (shown, elided) = elide_text_to_width(ctx, "My Passport", font, 200.0);
+            assert_eq!(shown, "My Passport");
+            assert!(!elided);
+        });
+    }
+
+    #[test]
+    fn elide_text_to_width_shortens_long_text_with_ellipsis_within_width() {
+        in_frame(|ctx| {
+            let font = FontId::proportional(12.0);
+            let label = "FAMILY_PHOTOS_AND_VIDEOS_ARCHIVE";
+            let max_width = text_width(ctx, label, font.clone()) / 2.0;
+
+            let (shown, elided) = elide_text_to_width(ctx, label, font.clone(), max_width);
+            assert!(elided);
+            let kept = shown
+                .strip_suffix('\u{2026}')
+                .expect("ends with an ellipsis");
+            assert!(!kept.is_empty() && label.starts_with(kept), "{shown}");
+            assert!(text_width(ctx, &shown, font) <= max_width + 0.5, "{shown}");
+        });
     }
 }
