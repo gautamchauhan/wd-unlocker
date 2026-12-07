@@ -259,3 +259,6 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod residue_tests;

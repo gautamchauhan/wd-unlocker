@@ -481,7 +481,11 @@ impl Write for BoundedVecWriter<'_> {
     }
 }
 
-fn serialize_request_bounded(request: &HelperRequest) -> Result<Zeroizing<Vec<u8>>, HelperError> {
+/// Serialize a request into a zeroizing buffer pre-allocated to [`MAX_HELPER_STDIN_BYTES`]
+/// that never reallocates; oversized requests fail with [`ErrorKind::InvalidInput`].
+pub fn serialize_request_bounded(
+    request: &HelperRequest,
+) -> Result<Zeroizing<Vec<u8>>, HelperError> {
     // Pre-allocate to the maximum allowed JSON size and write through BoundedVecWriter
     // so secret bytes can never trigger a heap reallocation leaving unzeroized copies.
     let mut payload = Zeroizing::new(Vec::with_capacity(MAX_HELPER_STDIN_BYTES));
