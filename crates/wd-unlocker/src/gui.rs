@@ -17,8 +17,9 @@ use wd_core::ipc::{
     ErrorKind, HelperError, ProbeResult, MAX_PASSWORD_BYTES,
 };
 use wd_core::protocol::{
-    normalize_and_validate_hint, ChangePasswordOutcome, CipherId, DisablePasswordOutcome,
-    HintUpdate, SecurityStatus, SetPasswordOutcome, UnlockOutcome, MAX_HINT_UTF16_UNITS,
+    hint_has_unsafe_chars, normalize_and_validate_hint, ChangePasswordOutcome, CipherId,
+    DisablePasswordOutcome, HintUpdate, SecurityStatus, SetPasswordOutcome, UnlockOutcome,
+    MAX_HINT_UTF16_UNITS,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -2922,10 +2923,10 @@ impl eframe::App for WdUnlockerApp {
                         );
                         body_ui.add_space(12.0);
 
-                        let hint_has_nul = self.hint_input.contains('\0');
+                        let hint_has_unsafe = hint_has_unsafe_chars(&self.hint_input);
                         let hint_utf16_len = self.hint_input.trim().encode_utf16().count();
                         let hint_too_long = hint_utf16_len > MAX_HINT_UTF16_UNITS;
-                        let hint_invalid = hint_has_nul || hint_too_long;
+                        let hint_invalid = hint_has_unsafe || hint_too_long;
                         let passwords_mismatch = !self.confirm_password.is_empty()
                             && *self.new_password != *self.confirm_password;
                         let can_submit = !self.busy
@@ -3092,7 +3093,7 @@ impl eframe::App for WdUnlockerApp {
                                     .font(bold_font(12.0))
                                     .color(palette.text_secondary),
                             );
-                            if hint_has_nul {
+                            if hint_has_unsafe {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
@@ -3215,10 +3216,10 @@ impl eframe::App for WdUnlockerApp {
                         );
                         body_ui.add_space(5.0);
 
-                        let hint_has_nul = self.hint_input.contains('\0');
+                        let hint_has_unsafe = hint_has_unsafe_chars(&self.hint_input);
                         let hint_utf16_len = self.hint_input.trim().encode_utf16().count();
                         let hint_too_long = hint_utf16_len > MAX_HINT_UTF16_UNITS;
-                        let hint_invalid = hint_has_nul || hint_too_long;
+                        let hint_invalid = hint_has_unsafe || hint_too_long;
                         let passwords_mismatch = !self.confirm_password.is_empty()
                             && *self.new_password != *self.confirm_password;
                         let can_submit = !self.busy
@@ -3453,7 +3454,7 @@ impl eframe::App for WdUnlockerApp {
                                     .font(bold_font(11.5))
                                     .color(palette.text_secondary),
                             );
-                            if hint_has_nul {
+                            if hint_has_unsafe {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {

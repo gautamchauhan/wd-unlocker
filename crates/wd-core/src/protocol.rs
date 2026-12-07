@@ -363,15 +363,28 @@ pub fn parse_hsb1(sector: &[u8; BLOCK_SIZE]) -> Result<Hsb1Info, ProtocolError> 
     })
 }
 
-/// Characters a password hint must not contain: control characters (which can drive a
-/// terminal or break the GUI layout) and Unicode bidirectional formatting characters (which
-/// can visually reorder the displayed text).
+/// Characters a password hint must not contain: control characters and line/paragraph
+/// separators (which can drive a terminal or break the GUI layout) and Unicode
+/// bidirectional formatting characters (which can visually reorder the displayed text).
 fn is_unsafe_hint_char(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
-            '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+            '\u{061c}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
         )
+}
+
+/// Whether a hint (after trimming surrounding whitespace, as [`normalize_and_validate_hint`]
+/// does) contains characters that [`normalize_and_validate_hint`] rejects. Lets the GUI flag
+/// them while the user types.
+pub fn hint_has_unsafe_chars(hint: &str) -> bool {
+    hint.trim().chars().any(is_unsafe_hint_char)
 }
 
 pub fn normalize_and_validate_hint(hint: Option<&str>) -> Result<Option<String>, ProtocolError> {
@@ -382,7 +395,7 @@ pub fn normalize_and_validate_hint(hint: Option<&str>) -> Result<Option<String>,
     if trimmed.is_empty() {
         return Ok(None);
     }
-    if trimmed.chars().any(is_unsafe_hint_char) {
+    if hint_has_unsafe_chars(trimmed) {
         return Err(ProtocolError::InvalidHint);
     }
     if trimmed.encode_utf16().count() > MAX_HINT_UTF16_UNITS {
@@ -1012,6 +1025,14 @@ mod tests {
             "rlo\u{202e}override",
             "isolate\u{2066}x",
             "mark\u{200f}x",
+            "alm\u{061c}x",
+            "lrm\u{200e}x",
+            "lre\u{202a}x",
+            "lro\u{202d}x",
+            "fsi\u{2068}x",
+            "pdi\u{2069}x",
+            "line\u{2028}separator",
+            "para\u{2029}separator",
         ] {
             assert!(
                 matches!(
@@ -1031,6 +1052,16 @@ mod tests {
     }
 
     #[test]
+    fn hint_has_unsafe_chars_matches_validation_after_trimming() {
+        assert!(!hint_has_unsafe_chars("  my hint\n"));
+        assert!(hint_has_unsafe_chars("my\nhint"));
+        assert!(hint_has_unsafe_chars("\u{1b}my hint"));
+        assert!(!hint_has_unsafe_chars(
+            "emoji \u{1f468}\u{200d}\u{1f4bb} ok"
+        ));
+    }
+
+    #[test]
     fn parse_hsb1_replaces_control_and_bidi_characters_in_stored_hints() {
         // Hints written by other tools are not validated; neutralize them on read.
         let sector = build_valid_hsb1(1000, "WDC.", Some("a\u{1b}b\nc\u{202e}d\u{9b}e"));
@@ -1039,6 +1070,21 @@ mod tests {
             info.hint.as_deref(),
             Some("a\u{fffd}b\u{fffd}c\u{fffd}d\u{fffd}e")
         );
+
+        // Surrounding whitespace is trimmed first; a leading non-whitespace control is replaced.
+        let edges = build_valid_hsb1(1000, "WDC.", Some("\u{1b}hint\u{2069}\n"));
+        assert_eq!(
+            parse_hsb1(&edges).unwrap().hint.as_deref(),
+            Some("\u{fffd}hint\u{fffd}")
+        );
+
+        // Replacement keeps the UTF-16 length (every replaced character is a single unit).
+        let stored = "x\u{202e}y\u{9b}z\u{2028}w";
+        let parsed = parse_hsb1(&build_valid_hsb1(1000, "WDC.", Some(stored)))
+            .unwrap()
+            .hint
+            .unwrap();
+        assert_eq!(parsed.encode_utf16().count(), stored.encode_utf16().count());
     }
 
     #[test]
