@@ -488,6 +488,11 @@ pub fn unlock<T: ScsiTransport>(
     transport: &mut T,
     password: &str,
 ) -> Result<UnlockOutcome, ProtocolError> {
+    // An empty password can never be right; rejecting it here keeps callers that bypass the
+    // GUI/CLI checks (the helper, the direct-root path) from spending a lockout attempt.
+    if password.is_empty() {
+        return Err(ProtocolError::PasswordEmpty);
+    }
     validate_password_length(password)?;
     let status = get_encryption_status(transport)?;
     match status.security_status {
@@ -2026,6 +2031,17 @@ mod tests {
             ));
             mock.assert_exhausted();
         }
+    }
+
+    #[test]
+    fn unlock_rejects_empty_password_before_any_scsi_command() {
+        // No mock steps: issuing any SCSI command (status read or unlock) would panic.
+        let mut mock = MockTransport::new(vec![]);
+        assert!(matches!(
+            unlock(&mut mock, ""),
+            Err(ProtocolError::PasswordEmpty)
+        ));
+        mock.assert_exhausted();
     }
 
     #[test]
