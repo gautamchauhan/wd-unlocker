@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Project name in docs and scripts:** the README, `CONTRIBUTING.md`, `RELEASING.md`, the issue forms, and the `install.sh` / `uninstall.sh` banners and messages now call the project **Disk Unlocker for Western Digital**, matching the app, instead of "WD Unlocker". `wd-unlocker` stays as the repository, package, command, and file name, so signed releases keep verifying against `gautamchauhan/wd-unlocker`.
+
 ## [0.3.0] - 2026-12-07
 
 ### Added

@@ -1,6 +1,6 @@
-# Contributing to WD Unlocker
+# Contributing to Disk Unlocker for Western Digital
 
-Thank you for your interest in contributing to WD Unlocker! This document provides guidelines for contributing to the project.
+Thank you for your interest in contributing to Disk Unlocker for Western Digital! This document provides guidelines for contributing to the project.
 
 ## How to Contribute
 

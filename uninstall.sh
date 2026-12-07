@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 
-# Uninstall script for WD Unlocker
+# Uninstall script for Disk Unlocker for Western Digital
 
 set -euo pipefail
 
-echo "======================================"
-echo "WD Unlocker Uninstall Script"
-echo "======================================"
+echo "==================================================="
+echo "Disk Unlocker for Western Digital: Uninstall Script"
+echo "==================================================="
 echo ""
 
 if [ "${EUID}" -eq 0 ]; then
@@ -81,5 +81,5 @@ if [ "$NEEDS_SUDO" -eq 1 ]; then
 fi
 
 echo ""
-echo "WD Unlocker has been uninstalled."
+echo "Disk Unlocker for Western Digital has been uninstalled."
 echo ""

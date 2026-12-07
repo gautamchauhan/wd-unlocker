@@ -1,4 +1,4 @@
-# WD Unlocker for Linux
+# Disk Unlocker for Western Digital
 
 [![CI](https://github.com/gautamchauhan/wd-unlocker/actions/workflows/ci.yml/badge.svg)](https://github.com/gautamchauhan/wd-unlocker/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/gautamchauhan/wd-unlocker?display_name=tag)](https://github.com/gautamchauhan/wd-unlocker/releases)
@@ -8,13 +8,13 @@
 
 A pure-Rust GUI and CLI application for unlocking hardware-encrypted Western Digital external hard disks (My Passport & My Book) on Linux — **with no root access or sudo prompt required at unlock time** and **no Python, GTK, `pipx`, `wdpass`, `lsscsi`, or `sg3-utils` dependencies**.
 
-> **Unofficial community project:** WD Unlocker for Linux is an independent open-source project and is not affiliated with, endorsed by, or sponsored by Western Digital Corporation. "Western Digital", "WD", "My Passport", and "My Book" are trademarks of Western Digital Corporation.
+> **Unofficial community project:** Disk Unlocker for Western Digital (`wd-unlocker`) is an independent open-source project and is not affiliated with, endorsed by, or sponsored by Western Digital Corporation. "Western Digital", "WD", "My Passport", and "My Book" are trademarks of Western Digital Corporation.
 
 ## Screenshots
 
 | Locked (Dark) | Unlocked (Dark) | Locked (Light) |
 | :---: | :---: | :---: |
-| ![WD Unlocker locked drive in dark theme](docs/images/locked-dark.png) | ![WD Unlocker unlocked drive in dark theme](docs/images/unlocked-dark.png) | ![WD Unlocker locked drive in light theme](docs/images/locked-light.png) |
+| ![Disk Unlocker for Western Digital with a locked drive in the dark theme](docs/images/locked-dark.png) | ![Disk Unlocker for Western Digital with an unlocked drive in the dark theme](docs/images/unlocked-dark.png) | ![Disk Unlocker for Western Digital with a locked drive in the light theme](docs/images/locked-light.png) |
 
 ## Features
 
