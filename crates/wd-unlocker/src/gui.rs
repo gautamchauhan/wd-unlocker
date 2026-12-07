@@ -292,9 +292,9 @@ impl WdPalette {
                 text_secondary: Color32::from_rgb(72, 89, 114),
                 text_muted: Color32::from_rgb(92, 106, 128),
                 divider: Color32::from_rgb(216, 225, 237),
-                success: Color32::from_rgb(18, 138, 75),
+                success: Color32::from_rgb(16, 124, 67),
                 success_bg: Color32::from_rgba_unmultiplied(18, 138, 75, 20),
-                warn: Color32::from_rgb(184, 108, 0),
+                warn: Color32::from_rgb(154, 90, 0),
                 warn_bg: Color32::from_rgba_unmultiplied(184, 108, 0, 22),
                 error: Color32::from_rgb(202, 50, 42),
                 error_bg: Color32::from_rgba_unmultiplied(202, 50, 42, 20),
@@ -4577,6 +4577,42 @@ mod tests {
             }
         };
         (hi + 0.05) / (lo + 0.05)
+    }
+
+    /// Composite a (possibly translucent) color over an opaque base, as the painter does.
+    fn composite_over(top: Color32, base: Color32) -> Color32 {
+        let [r, g, b, a] = top.to_srgba_unmultiplied();
+        let alpha = f32::from(a) / 255.0;
+        let mix =
+            |t: u8, u: u8| (f32::from(t) * alpha + f32::from(u) * (1.0 - alpha)).round() as u8;
+        Color32::from_rgb(mix(r, base.r()), mix(g, base.g()), mix(b, base.b()))
+    }
+
+    #[test]
+    fn status_colors_meet_wcag_aa_on_pills_and_backgrounds() {
+        for dark in [false, true] {
+            let p = WdPalette::for_mode(dark);
+            for (name, fg, tint) in [
+                ("success", p.success, p.success_bg),
+                ("warn", p.warn, p.warn_bg),
+                ("error", p.error, p.error_bg),
+                ("info", p.info, p.info_bg),
+            ] {
+                // Status pills draw the color on its tint over a card; banners draw it on the
+                // window background.
+                for (surface_name, surface) in [
+                    ("pill", composite_over(tint, p.card_bg)),
+                    ("card_bg", p.card_bg),
+                    ("bg", p.bg),
+                ] {
+                    let ratio = contrast_ratio(fg, surface);
+                    assert!(
+                        ratio >= 4.5,
+                        "{name} on {surface_name} (dark={dark}) is {ratio:.2}:1, below 4.5:1"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
