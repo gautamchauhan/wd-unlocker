@@ -3628,24 +3628,40 @@ impl eframe::App for WdUnlockerApp {
                                 .show(body_ui, |ui| {
                                     let row_w = ui.available_width();
                                     ui.set_min_width(row_w);
-                                    ui.allocate_ui_with_layout(
-                                        Vec2::new(row_w, 18.0),
-                                        egui::Layout::left_to_right(egui::Align::Center),
-                                        |ui| {
-                                            ui.spacing_mut().item_spacing.x = 7.0;
-                                            paint_status_icon(ui, StatusIcon::Info, palette.info);
-                                            ui.label(
-                                                RichText::new("Password hint:")
-                                                    .font(bold_font(12.0))
-                                                    .color(palette.text_secondary),
-                                            );
-                                            ui.label(
-                                                RichText::new(hint)
-                                                    .font(regular_font(12.0))
-                                                    .color(palette.text_primary),
-                                            );
-                                        },
+                                    // Hints may be up to MAX_HINT_UTF16_UNITS long: wrap them
+                                    // under the label instead of overflowing the card.
+                                    let icon_gap = 7.0;
+                                    let icon_size = 15.0;
+                                    let mut hint_job = egui::text::LayoutJob::default();
+                                    hint_job.append(
+                                        "Password hint: ",
+                                        0.0,
+                                        egui::TextFormat::simple(
+                                            bold_font(12.0),
+                                            palette.text_secondary,
+                                        ),
                                     );
+                                    hint_job.append(
+                                        hint,
+                                        0.0,
+                                        egui::TextFormat::simple(
+                                            regular_font(12.0),
+                                            palette.text_primary,
+                                        ),
+                                    );
+                                    ui.horizontal_top(|ui| {
+                                        ui.spacing_mut().item_spacing.x = icon_gap;
+                                        ui.vertical(|ui| {
+                                            ui.add_space(1.0);
+                                            paint_status_icon(ui, StatusIcon::Info, palette.info);
+                                        });
+                                        ui.vertical(|ui| {
+                                            ui.set_max_width(
+                                                (row_w - icon_size - icon_gap).max(120.0),
+                                            );
+                                            ui.add(egui::Label::new(hint_job).wrap());
+                                        });
+                                    });
                                 });
                             body_ui.add_space(11.0);
                         }
