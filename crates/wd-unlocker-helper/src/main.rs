@@ -121,6 +121,8 @@ fn read_bounded_utf8_from_reader<R: Read>(reader: &mut R) -> Result<Zeroizing<St
 
 fn read_request_from_reader<R: Read>(reader: &mut R) -> Result<HelperRequest, HelperError> {
     let text = read_bounded_utf8_from_reader(reader)?;
+    // Parse from the zeroizing in-memory buffer (never a stream): HelperRequest decodes its
+    // hex-encoded secrets as zero-copy borrows of `text` straight into Zeroizing storage.
     serde_json::from_str::<HelperRequest>(text.trim()).map_err(|e| HelperError {
         kind: ErrorKind::HelperFailed,
         message: format!("invalid JSON request: {e}"),
@@ -306,3 +308,6 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod residue_tests;

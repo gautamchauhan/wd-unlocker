@@ -45,26 +45,226 @@ impl Read for UnbufferedStdin {
     }
 }
 
-mod serde_zeroizing_string {
-    use serde::{Deserialize, Deserializer, Serializer};
-    use zeroize::Zeroizing;
+/// Wire encoding for [`HelperRequest`].
+///
+/// Secret fields travel as hex-encoded UTF-8 bytes, so their JSON form never contains
+/// escapes. The helper can then parse each secret as a zero-copy borrow of its zeroizing
+/// input buffer and decode it straight into `Zeroizing` storage: serde_json never unescapes
+/// a secret into its internal scratch buffer, and deserializing through the flat
+/// `WireRequest` struct (instead of serde's internally tagged enum support) keeps serde from
+/// buffering fields into its private, unzeroized `Content` representation.
+mod wire {
+    use std::fmt::{self, Write as _};
 
-    pub fn serialize<S>(val: &Zeroizing<String>, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_str(val.as_str())
+    use serde::de::{self, Deserializer, Visitor};
+    use serde::{Deserialize, Serializer};
+    use zeroize::{Zeroize, Zeroizing};
+
+    use super::HelperRequest;
+    use crate::protocol::HintUpdate;
+
+    const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+    struct HexDisplay<'a>(&'a [u8]);
+
+    impl fmt::Display for HexDisplay<'_> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            for &byte in self.0 {
+                f.write_char(char::from(HEX_DIGITS[usize::from(byte >> 4)]))?;
+                f.write_char(char::from(HEX_DIGITS[usize::from(byte & 0x0f)]))?;
+            }
+            Ok(())
+        }
     }
 
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<Zeroizing<String>, D::Error>
+    /// Serialize a secret as lowercase hex, streamed directly into the serializer's writer
+    /// via `collect_str` (serde_json does not build an intermediate `String`).
+    pub(super) fn serialize_secret<S: Serializer>(
+        secret: &Zeroizing<String>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(&HexDisplay(secret.as_bytes()))
+    }
+
+    /// A secret decoded from its hex wire form directly into zeroizing storage.
+    struct HexSecret(Zeroizing<String>);
+
+    impl<'de> Deserialize<'de> for HexSecret {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            deserializer.deserialize_str(HexSecretVisitor)
+        }
+    }
+
+    struct HexSecretVisitor;
+
+    impl<'de> Visitor<'de> for HexSecretVisitor {
+        type Value = HexSecret;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a hex-encoded secret string")
+        }
+
+        fn visit_borrowed_str<E: de::Error>(self, hex: &'de str) -> Result<HexSecret, E> {
+            decode_hex(hex).map(HexSecret)
+        }
+
+        fn visit_str<E: de::Error>(self, _copied: &str) -> Result<HexSecret, E> {
+            // Only reached when the deserializer had to copy the string (to unescape it, or
+            // because it reads from a stream). Refuse it, and never echo the value.
+            Err(E::custom(
+                "secret fields must be plain hex strings parsed from an in-memory buffer",
+            ))
+        }
+    }
+
+    fn decode_hex<E: de::Error>(hex: &str) -> Result<Zeroizing<String>, E> {
+        let digits = hex.as_bytes();
+        if !digits.len().is_multiple_of(2) {
+            return Err(E::custom(
+                "secret field must have an even number of hex digits",
+            ));
+        }
+        // Exact capacity: pushing the decoded bytes never reallocates.
+        let mut bytes = Zeroizing::new(Vec::with_capacity(digits.len() / 2));
+        let (pairs, _) = digits.as_chunks::<2>();
+        for &[high_digit, low_digit] in pairs {
+            match (hex_value(high_digit), hex_value(low_digit)) {
+                (Some(high), Some(low)) => bytes.push((high << 4) | low),
+                _ => return Err(E::custom("secret field must contain only hex digits")),
+            }
+        }
+        match String::from_utf8(std::mem::take(&mut *bytes)) {
+            Ok(text) => Ok(Zeroizing::new(text)),
+            Err(err) => {
+                let mut raw = err.into_bytes();
+                raw.zeroize();
+                Err(E::custom("secret field is not valid UTF-8"))
+            }
+        }
+    }
+
+    fn hex_value(digit: u8) -> Option<u8> {
+        match digit {
+            b'0'..=b'9' => Some(digit - b'0'),
+            b'a'..=b'f' => Some(digit - b'a' + 10),
+            b'A'..=b'F' => Some(digit - b'A' + 10),
+            _ => None,
+        }
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum WireOp {
+        Probe,
+        Unlock,
+        SetPassword,
+        ChangePassword,
+        DisablePassword,
+    }
+
+    /// Every field any request may carry, deserialized as a plain struct so each field is
+    /// read straight from the JSON input in whatever order it appears.
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct WireRequest {
+        op: WireOp,
+        sg_device: String,
+        password_hex: Option<HexSecret>,
+        current_password_hex: Option<HexSecret>,
+        new_password_hex: Option<HexSecret>,
+        /// Outer `Option` records presence, so a `"hint": null` on the wrong op is rejected.
+        #[serde(default, deserialize_with = "present")]
+        hint: Option<Option<String>>,
+        hint_update: Option<HintUpdate>,
+    }
+
+    fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
     where
         D: Deserializer<'de>,
+        T: Deserialize<'de>,
     {
-        String::deserialize(deserializer).map(Zeroizing::new)
+        T::deserialize(deserializer).map(Some)
+    }
+
+    fn required<T>(value: Option<T>, name: &str) -> Result<T, String> {
+        value.ok_or_else(|| format!("missing field `{name}`"))
+    }
+
+    impl WireRequest {
+        fn into_request(self) -> Result<HelperRequest, String> {
+            let WireRequest {
+                op,
+                sg_device,
+                password_hex,
+                current_password_hex,
+                new_password_hex,
+                hint,
+                hint_update,
+            } = self;
+
+            let allowed: &[&str] = match op {
+                WireOp::Probe => &[],
+                WireOp::Unlock => &["password_hex"],
+                WireOp::SetPassword => &["new_password_hex", "hint"],
+                WireOp::ChangePassword => {
+                    &["current_password_hex", "new_password_hex", "hint_update"]
+                }
+                WireOp::DisablePassword => &["current_password_hex"],
+            };
+            let present = [
+                ("password_hex", password_hex.is_some()),
+                ("current_password_hex", current_password_hex.is_some()),
+                ("new_password_hex", new_password_hex.is_some()),
+                ("hint", hint.is_some()),
+                ("hint_update", hint_update.is_some()),
+            ];
+            if let Some((name, _)) = present
+                .iter()
+                .find(|(name, is_present)| *is_present && !allowed.contains(name))
+            {
+                return Err(format!("field `{name}` is not valid for this op"));
+            }
+
+            Ok(match op {
+                WireOp::Probe => HelperRequest::Probe { sg_device },
+                WireOp::Unlock => HelperRequest::Unlock {
+                    sg_device,
+                    password: required(password_hex, "password_hex")?.0,
+                },
+                WireOp::SetPassword => HelperRequest::SetPassword {
+                    sg_device,
+                    new_password: required(new_password_hex, "new_password_hex")?.0,
+                    hint: hint.flatten(),
+                },
+                WireOp::ChangePassword => HelperRequest::ChangePassword {
+                    sg_device,
+                    current_password: required(current_password_hex, "current_password_hex")?.0,
+                    new_password: required(new_password_hex, "new_password_hex")?.0,
+                    hint_update: required(hint_update, "hint_update")?,
+                },
+                WireOp::DisablePassword => HelperRequest::DisablePassword {
+                    sg_device,
+                    current_password: required(current_password_hex, "current_password_hex")?.0,
+                },
+            })
+        }
+    }
+
+    impl<'de> Deserialize<'de> for HelperRequest {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            WireRequest::deserialize(deserializer)?
+                .into_request()
+                .map_err(de::Error::custom)
+        }
     }
 }
 
-#[derive(Serialize, Deserialize)]
+/// A typed request to `wd-unlocker-helper`, sent as one JSON object on its stdin.
+///
+/// Secret fields are hex-encoded on the wire (see the private `wire` module). Deserialize
+/// requests only from an in-memory buffer (`serde_json::from_str` / `from_slice`), which lets
+/// secrets be decoded without intermediate copies; stream deserializers are rejected.
+#[derive(Serialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum HelperRequest {
     Probe {
@@ -72,26 +272,32 @@ pub enum HelperRequest {
     },
     Unlock {
         sg_device: String,
-        #[serde(with = "serde_zeroizing_string")]
+        #[serde(rename = "password_hex", serialize_with = "wire::serialize_secret")]
         password: Zeroizing<String>,
     },
     SetPassword {
         sg_device: String,
-        #[serde(with = "serde_zeroizing_string")]
+        #[serde(rename = "new_password_hex", serialize_with = "wire::serialize_secret")]
         new_password: Zeroizing<String>,
         hint: Option<String>,
     },
     ChangePassword {
         sg_device: String,
-        #[serde(with = "serde_zeroizing_string")]
+        #[serde(
+            rename = "current_password_hex",
+            serialize_with = "wire::serialize_secret"
+        )]
         current_password: Zeroizing<String>,
-        #[serde(with = "serde_zeroizing_string")]
+        #[serde(rename = "new_password_hex", serialize_with = "wire::serialize_secret")]
         new_password: Zeroizing<String>,
         hint_update: HintUpdate,
     },
     DisablePassword {
         sg_device: String,
-        #[serde(with = "serde_zeroizing_string")]
+        #[serde(
+            rename = "current_password_hex",
+            serialize_with = "wire::serialize_secret"
+        )]
         current_password: Zeroizing<String>,
     },
 }
@@ -299,7 +505,11 @@ impl Write for BoundedVecWriter<'_> {
     }
 }
 
-fn serialize_request_bounded(request: &HelperRequest) -> Result<Zeroizing<Vec<u8>>, HelperError> {
+/// Serialize a request into a zeroizing buffer pre-allocated to [`MAX_HELPER_STDIN_BYTES`]
+/// that never reallocates; oversized requests fail with [`ErrorKind::InvalidInput`].
+pub fn serialize_request_bounded(
+    request: &HelperRequest,
+) -> Result<Zeroizing<Vec<u8>>, HelperError> {
     // Pre-allocate to the maximum allowed JSON size and write through BoundedVecWriter
     // so secret bytes can never trigger a heap reallocation leaving unzeroized copies.
     let mut payload = Zeroizing::new(Vec::with_capacity(MAX_HELPER_STDIN_BYTES));
@@ -640,6 +850,142 @@ mod tests {
         ));
     }
 
+    fn hex(s: &str) -> String {
+        s.bytes().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn helper_request_wire_format_hex_encodes_secrets() {
+        let raw_pw = "p\"\\ \u{1F511}";
+        let req = HelperRequest::ChangePassword {
+            sg_device: "/dev/sg0".to_string(),
+            current_password: Zeroizing::new(raw_pw.to_string()),
+            new_password: Zeroizing::new("new".to_string()),
+            hint_update: HintUpdate::Keep,
+        };
+        let json = String::from_utf8(serialize_request_bounded(&req).unwrap().to_vec()).unwrap();
+        assert_eq!(
+            json,
+            format!(
+                r#"{{"op":"change_password","sg_device":"/dev/sg0","current_password_hex":"{}","new_password_hex":"{}","hint_update":{{"mode":"keep"}}}}"#,
+                hex(raw_pw),
+                hex("new")
+            )
+        );
+        assert!(
+            !json.contains('\\'),
+            "secret fields must never need JSON escapes"
+        );
+    }
+
+    #[test]
+    fn helper_request_parses_secrets_in_any_field_order() {
+        let json = format!(
+            r#"{{"password_hex":"{}","sg_device":"/dev/sg0","op":"unlock"}}"#,
+            hex("ab\"c")
+        );
+        match serde_json::from_str::<HelperRequest>(&json).unwrap() {
+            HelperRequest::Unlock {
+                sg_device,
+                password,
+            } => {
+                assert_eq!(sg_device, "/dev/sg0");
+                assert_eq!(password.as_str(), "ab\"c");
+            }
+            other => panic!("expected Unlock, got {other:?}"),
+        }
+
+        let set_json = format!(
+            r#"{{"hint":null,"new_password_hex":"{}","op":"set_password","sg_device":"/dev/sg2"}}"#,
+            hex("pw")
+        );
+        assert!(matches!(
+            serde_json::from_str::<HelperRequest>(&set_json).unwrap(),
+            HelperRequest::SetPassword { new_password, hint: None, .. } if new_password.as_str() == "pw"
+        ));
+    }
+
+    #[test]
+    fn helper_request_rejects_non_hex_or_escaped_secrets_without_echoing_them() {
+        for (password_field, why) in [
+            (r#""s3cr3t-value""#, "plaintext instead of hex"),
+            (r#""\u0036\u0031""#, "JSON escapes inside the hex string"),
+            (r#""616""#, "odd-length hex"),
+            (r#""zz""#, "non-hex digits"),
+            (r#""ff""#, "hex that is not UTF-8"),
+            ("1234", "number instead of string"),
+        ] {
+            let json = format!(
+                r#"{{"op":"unlock","sg_device":"/dev/sg0","password_hex":{password_field}}}"#
+            );
+            let err = match serde_json::from_str::<HelperRequest>(&json) {
+                Ok(req) => panic!("{why}: accepted as {req:?}"),
+                Err(err) => err.to_string(),
+            };
+            assert!(
+                !err.contains("s3cr3t"),
+                "{why}: error echoed the secret: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn helper_request_rejects_unknown_missing_misplaced_and_duplicate_fields() {
+        let pw = hex("pw");
+        for (json, why) in [
+            (
+                r#"{"op":"probe","sg_device":"/dev/sg0","extra":1}"#.to_string(),
+                "unknown field",
+            ),
+            (
+                format!(r#"{{"op":"probe","sg_device":"/dev/sg0","password_hex":"{pw}"}}"#),
+                "password on probe",
+            ),
+            (
+                format!(
+                    r#"{{"op":"unlock","sg_device":"/dev/sg0","password_hex":"{pw}","hint":null}}"#
+                ),
+                "hint on unlock",
+            ),
+            (
+                r#"{"op":"unlock","sg_device":"/dev/sg0"}"#.to_string(),
+                "missing password",
+            ),
+            (
+                format!(
+                    r#"{{"op":"change_password","sg_device":"/dev/sg0","current_password_hex":"{pw}","new_password_hex":"{pw}"}}"#
+                ),
+                "missing hint_update",
+            ),
+            (
+                format!(r#"{{"op":"unlock","password_hex":"{pw}"}}"#),
+                "missing sg_device",
+            ),
+            (
+                format!(
+                    r#"{{"op":"unlock","sg_device":"/dev/sg0","password_hex":"{pw}","password_hex":"{pw}"}}"#
+                ),
+                "duplicate password",
+            ),
+            (
+                r#"{"op":"format_drive","sg_device":"/dev/sg0"}"#.to_string(),
+                "unknown op",
+            ),
+            (
+                r#"{"op":"unlock","sg_device":"/dev/sg0","password":"hunter2"}"#.to_string(),
+                "legacy plaintext password field",
+            ),
+            (
+                format!(r#"{{"op":"unlock","sg_device":"/dev/sg0","password":"{pw}"}}"#),
+                "hex under the legacy field name",
+            ),
+        ] {
+            if let Ok(req) = serde_json::from_str::<HelperRequest>(&json) {
+                panic!("{why}: accepted as {req:?}");
+            }
+        }
+    }
+
     #[test]
     fn helper_response_json_round_trip() {
         let err_resp = HelperResponse::Error(HelperError {
@@ -865,25 +1211,25 @@ mod tests {
 
         // Exact boundary: serialized length == MAX_HELPER_STDIN_BYTES fits without reallocating,
         // while serialized length == MAX_HELPER_STDIN_BYTES + 1 fails with InvalidInput.
-        let empty_unlock = HelperRequest::Unlock {
-            sg_device: "/dev/sg0".to_string(),
-            password: Zeroizing::new(String::new()),
+        // Each password byte is two hex digits on the wire, so sg_device absorbs the parity.
+        let unlock = |sg_device: &str, pw_len: usize| HelperRequest::Unlock {
+            sg_device: sg_device.to_string(),
+            password: Zeroizing::new("a".repeat(pw_len)),
         };
-        let envelope_len = serde_json::to_string(&empty_unlock).unwrap().len();
-        let exact_pw_len = MAX_HELPER_STDIN_BYTES - envelope_len;
+        let mut sg_device = "/dev/sg0".to_string();
+        let mut envelope_len = serde_json::to_string(&unlock(&sg_device, 0)).unwrap().len();
+        if !(MAX_HELPER_STDIN_BYTES - envelope_len).is_multiple_of(2) {
+            sg_device.push('0');
+            envelope_len += 1;
+        }
+        let exact_pw_len = (MAX_HELPER_STDIN_BYTES - envelope_len) / 2;
 
-        let exact_req = HelperRequest::Unlock {
-            sg_device: "/dev/sg0".to_string(),
-            password: Zeroizing::new("a".repeat(exact_pw_len)),
-        };
-        let exact_buf = serialize_request_bounded(&exact_req).unwrap();
+        let exact_buf = serialize_request_bounded(&unlock(&sg_device, exact_pw_len)).unwrap();
         assert_eq!(exact_buf.len(), MAX_HELPER_STDIN_BYTES);
         assert_eq!(exact_buf.capacity(), MAX_HELPER_STDIN_BYTES);
 
-        let over_req = HelperRequest::Unlock {
-            sg_device: "/dev/sg0".to_string(),
-            password: Zeroizing::new("a".repeat(exact_pw_len + 1)),
-        };
+        sg_device.push('0');
+        let over_req = unlock(&sg_device, exact_pw_len);
         let err = serialize_request_bounded(&over_req).unwrap_err();
         assert_eq!(err.kind, ErrorKind::InvalidInput);
         assert!(err.message.contains("exceeds maximum allowed size"));
