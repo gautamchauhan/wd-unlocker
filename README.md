@@ -41,7 +41,10 @@ You can install either from a prebuilt [GitHub Release](https://github.com/gauta
 Run the installation script as your **normal user** (do not prefix with `sudo` — the script prepares/builds binaries unprivileged and prompts for `sudo` only for the one-time system setup):
 
 ```bash
-# From an extracted release tarball (uses prebuilt binaries automatically):
+# From a release tarball (uses prebuilt binaries automatically).
+# Download the .tar.gz and SHA256SUMS from the same release into one directory,
+# verify the checksum, then extract and install:
+sha256sum -c SHA256SUMS
 tar -xzf wd-unlocker-v*-x86_64-unknown-linux-gnu.tar.gz
 cd wd-unlocker-v*-x86_64-unknown-linux-gnu
 ./install.sh
@@ -50,6 +53,8 @@ cd wd-unlocker-v*-x86_64-unknown-linux-gnu
 chmod +x install.sh
 ./install.sh
 ```
+
+`sha256sum -c SHA256SUMS` must report `OK` for the tarball. If it reports `FAILED` (or `No such file or directory`), delete the download and fetch both files again; do not run `./install.sh` from it. The checksum detects corrupted or incomplete downloads; it is not a cryptographic signature of the release.
 
 `./install.sh` automatically builds from source when `Cargo.toml` is present and installs the bundled prebuilt binaries in release tarballs (you can also pass `--prebuilt` or `--from-source` explicitly).
 

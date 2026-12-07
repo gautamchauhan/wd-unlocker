@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - GitHub issue forms (bug report, feature request, config) and pull request template.
 - Security disclosure policy (`SECURITY.md`), release guide (`RELEASING.md`), and repository engineering guidelines (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`).
 - Sanitized dark and light mode UI screenshots in `docs/images/` embedded in `README.md`, along with CI/release badges, trademark disclaimer, and security callout.
+- Release tarball `SHA256SUMS` verification steps (`sha256sum -c SHA256SUMS`) in `README.md`, and a pre-publish tarball checksum and layout smoke check in `RELEASING.md`.
 
 ### Changed
 - **Hardened secret memory zeroization:** upgraded `sha2` to `0.11` with its `zeroize` feature (`Sha256` state and block buffer zeroized on drop, writing digests directly into `Zeroizing<[u8; 32]>` via `finalize_into_reset`, raising MSRV to Rust 1.88) and replaced growing stdin/IPC secret buffers with fixed-capacity pre-allocated `Zeroizing<Vec<u8>>` buffers that never reallocate.
