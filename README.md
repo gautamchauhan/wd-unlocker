@@ -43,18 +43,21 @@ Run the installation script as your **normal user** (do not prefix with `sudo` â
 ```bash
 # From a release tarball (uses prebuilt binaries automatically).
 # Download the .tar.gz and SHA256SUMS from the same release into one directory,
-# verify the checksum, then extract and install:
-sha256sum -c SHA256SUMS
-tar -xzf wd-unlocker-v*-x86_64-unknown-linux-gnu.tar.gz
-cd wd-unlocker-v*-x86_64-unknown-linux-gnu
-./install.sh
+# then run this from that directory. Each step runs only if the previous one
+# succeeded, so a failed checksum stops before anything is extracted or installed:
+sha256sum -c SHA256SUMS && \
+  tar -xzf wd-unlocker-v*-x86_64-unknown-linux-gnu.tar.gz && \
+  cd wd-unlocker-v*-x86_64-unknown-linux-gnu && \
+  ./install.sh
+```
 
+```bash
 # Or from a git source checkout (builds release binaries automatically):
 chmod +x install.sh
 ./install.sh
 ```
 
-`sha256sum -c SHA256SUMS` must report `OK` for the tarball. If it reports `FAILED` (or `No such file or directory`), delete the download and fetch both files again; do not run `./install.sh` from it. The checksum detects corrupted or incomplete downloads; it is not a cryptographic signature of the release.
+`sha256sum -c SHA256SUMS` must report `OK` for the tarball. If it reports `FAILED` (or `No such file or directory`), the `&&` chain stops there and nothing is extracted or installed; delete the download and fetch both files again instead of extracting or installing it by hand. The checksum detects corrupted or incomplete downloads; it is not a cryptographic signature of the release.
 
 `./install.sh` automatically builds from source when `Cargo.toml` is present and installs the bundled prebuilt binaries in release tarballs (you can also pass `--prebuilt` or `--from-source` explicitly).
 
