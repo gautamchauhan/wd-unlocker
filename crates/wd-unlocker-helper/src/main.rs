@@ -174,6 +174,49 @@ mod tests {
     use wd_core::protocol::{HintUpdate, MAX_HINT_UTF16_UNITS};
 
     #[test]
+    fn handle_request_rejects_empty_passwords_before_opening_device() {
+        let sg = || "/dev/sg4294967295".to_string();
+        let empty = || Zeroizing::new(String::new());
+        let ok = || Zeroizing::new("pw".to_string());
+
+        let requests = [
+            HelperRequest::Unlock {
+                sg_device: sg(),
+                password: empty(),
+            },
+            HelperRequest::SetPassword {
+                sg_device: sg(),
+                new_password: empty(),
+                hint: None,
+            },
+            HelperRequest::ChangePassword {
+                sg_device: sg(),
+                current_password: empty(),
+                new_password: ok(),
+                hint_update: HintUpdate::Keep,
+            },
+            HelperRequest::ChangePassword {
+                sg_device: sg(),
+                current_password: ok(),
+                new_password: empty(),
+                hint_update: HintUpdate::Keep,
+            },
+            HelperRequest::DisablePassword {
+                sg_device: sg(),
+                current_password: empty(),
+            },
+        ];
+        for req in requests {
+            match handle_request(req) {
+                HelperResponse::Error(err) => {
+                    assert_eq!(err.kind, ErrorKind::InvalidInput, "{err:?}")
+                }
+                other => panic!("expected InvalidInput error, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn handle_request_rejects_oversized_passwords_before_opening_device() {
         // Nonexistent node: without upfront validation the helper would fail on the device
         // instead of rejecting the oversized password.

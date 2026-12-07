@@ -476,6 +476,16 @@ pub fn derive_password_hash(
     hash
 }
 
+/// Reject empty passwords and passwords longer than [`MAX_PASSWORD_BYTES`]. Callers outside
+/// this module (`wd-core::ipc`, `wd-unlocker-helper`) use it to reject bad input before
+/// launching the helper or opening a device.
+pub fn validate_password_input(password: &str) -> Result<(), ProtocolError> {
+    if password.is_empty() {
+        return Err(ProtocolError::PasswordEmpty);
+    }
+    validate_password_length(password)
+}
+
 /// Reject passwords longer than [`MAX_PASSWORD_BYTES`] (measured in UTF-8 bytes).
 pub fn validate_password_length(password: &str) -> Result<(), ProtocolError> {
     if password.len() > MAX_PASSWORD_BYTES {
@@ -488,6 +498,11 @@ pub fn unlock<T: ScsiTransport>(
     transport: &mut T,
     password: &str,
 ) -> Result<UnlockOutcome, ProtocolError> {
+    // An empty password can never be right; rejecting it here keeps callers that bypass the
+    // GUI/CLI checks (the helper, the direct-root path) from spending a lockout attempt.
+    if password.is_empty() {
+        return Err(ProtocolError::PasswordEmpty);
+    }
     validate_password_length(password)?;
     let status = get_encryption_status(transport)?;
     match status.security_status {
@@ -2026,6 +2041,17 @@ mod tests {
             ));
             mock.assert_exhausted();
         }
+    }
+
+    #[test]
+    fn unlock_rejects_empty_password_before_any_scsi_command() {
+        // No mock steps: issuing any SCSI command (status read or unlock) would panic.
+        let mut mock = MockTransport::new(vec![]);
+        assert!(matches!(
+            unlock(&mut mock, ""),
+            Err(ProtocolError::PasswordEmpty)
+        ));
+        mock.assert_exhausted();
     }
 
     #[test]

@@ -350,7 +350,7 @@ impl fmt::Debug for HelperRequest {
 
 impl HelperRequest {
     /// Validate request inputs that can be checked without touching a device (currently
-    /// every password against [`MAX_PASSWORD_BYTES`]).
+    /// every password: non-empty and at most [`MAX_PASSWORD_BYTES`]).
     pub fn validate(&self) -> Result<(), HelperError> {
         let passwords: &[&Zeroizing<String>] = match self {
             Self::Probe { .. } => &[],
@@ -366,7 +366,7 @@ impl HelperRequest {
             } => &[current_password],
         };
         for password in passwords {
-            crate::protocol::validate_password_length(password)?;
+            crate::protocol::validate_password_input(password)?;
         }
         Ok(())
     }
@@ -668,7 +668,7 @@ pub fn unlock_drive(
     sg_device: &str,
     password: Zeroizing<String>,
 ) -> Result<UnlockOutcome, HelperError> {
-    crate::protocol::validate_password_length(&password)?;
+    crate::protocol::validate_password_input(&password)?;
     if running_as_root() {
         let mut dev = SgDevice::open_wd_sg(sg_device)?;
         let outcome = crate::protocol::unlock(&mut dev, &password)?;
@@ -694,7 +694,7 @@ pub fn set_drive_password(
     new_password: Zeroizing<String>,
     hint: Option<String>,
 ) -> Result<SetPasswordOutcome, HelperError> {
-    crate::protocol::validate_password_length(&new_password)?;
+    crate::protocol::validate_password_input(&new_password)?;
     if running_as_root() {
         let mut dev = SgDevice::open_wd_sg(sg_device)?;
         let outcome = crate::protocol::set_password(&mut dev, &new_password, hint.as_deref())?;
@@ -722,8 +722,8 @@ pub fn change_drive_password(
     new_password: Zeroizing<String>,
     hint_update: HintUpdate,
 ) -> Result<ChangePasswordOutcome, HelperError> {
-    crate::protocol::validate_password_length(&current_password)?;
-    crate::protocol::validate_password_length(&new_password)?;
+    crate::protocol::validate_password_input(&current_password)?;
+    crate::protocol::validate_password_input(&new_password)?;
     if running_as_root() {
         let mut dev = SgDevice::open_wd_sg(sg_device)?;
         let outcome = crate::protocol::change_password(
@@ -755,7 +755,7 @@ pub fn disable_drive_password(
     sg_device: &str,
     current_password: Zeroizing<String>,
 ) -> Result<DisablePasswordOutcome, HelperError> {
-    crate::protocol::validate_password_length(&current_password)?;
+    crate::protocol::validate_password_input(&current_password)?;
     if running_as_root() {
         let mut dev = SgDevice::open_wd_sg(sg_device)?;
         let outcome = crate::protocol::disable_password(&mut dev, &current_password)?;
@@ -1168,6 +1168,27 @@ mod tests {
         let err = call_helper(&oversized).unwrap_err();
         assert_eq!(err.kind, ErrorKind::InvalidInput);
         assert!(err.message.contains("exceeds maximum allowed size"));
+    }
+
+    #[test]
+    fn drive_ops_reject_empty_passwords_before_device_access() {
+        // Nonexistent node: without the upfront check these calls fall through to the helper
+        // or device layer (HelperNotFound on CI, or a device error) instead of InvalidInput.
+        let sg = "/dev/sg4294967295";
+        let empty = || Zeroizing::new(String::new());
+        let ok = || Zeroizing::new("pw".to_string());
+
+        let errors = [
+            unlock_drive(sg, empty()).unwrap_err(),
+            set_drive_password(sg, empty(), None).unwrap_err(),
+            change_drive_password(sg, empty(), ok(), HintUpdate::Keep).unwrap_err(),
+            change_drive_password(sg, ok(), empty(), HintUpdate::Keep).unwrap_err(),
+            disable_drive_password(sg, empty()).unwrap_err(),
+        ];
+        for err in errors {
+            assert_eq!(err.kind, ErrorKind::InvalidInput, "{err:?}");
+            assert!(err.message.contains("cannot be empty"), "{err:?}");
+        }
     }
 
     #[test]
