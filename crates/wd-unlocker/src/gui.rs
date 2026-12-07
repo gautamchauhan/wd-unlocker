@@ -378,6 +378,22 @@ impl Drop for WdUnlockerApp {
     }
 }
 
+/// Intro text for the Set Hardware Password panel, ending with the data-loss warning.
+fn set_password_intro(palette: &WdPalette) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        "Your drive stays accessible now and will require this password on next reconnect.\n",
+        0.0,
+        egui::TextFormat::simple(regular_font(12.0), palette.text_secondary),
+    );
+    job.append(
+        crate::PASSWORD_LOSS_WARNING,
+        0.0,
+        egui::TextFormat::simple(bold_font(12.0), palette.text_primary),
+    );
+    job
+}
+
 fn bold_font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("bold".into()))
 }
@@ -2913,13 +2929,7 @@ impl eframe::App for WdUnlockerApp {
                                 .color(palette.text_primary),
                         );
                         body_ui.add_space(2.0);
-                        body_ui.label(
-                            RichText::new(
-                                "Your drive stays accessible now and will require this password on next reconnect.",
-                            )
-                            .font(regular_font(12.0))
-                            .color(palette.text_secondary),
-                        );
+                        body_ui.add(egui::Label::new(set_password_intro(&palette)).wrap());
                         body_ui.add_space(12.0);
 
                         let hint_has_nul = self.hint_input.contains('\0');
@@ -4437,6 +4447,18 @@ mod tests {
         // Center pixel inside the icon should be opaque
         let center_idx = (64 * 128 + 64) * 4;
         assert_eq!(icon.rgba[center_idx + 3], 255);
+    }
+
+    #[test]
+    fn set_password_intro_warns_that_a_forgotten_password_loses_data() {
+        for dark in [false, true] {
+            let job = set_password_intro(&WdPalette::for_mode(dark));
+            assert!(
+                job.text.contains(crate::PASSWORD_LOSS_WARNING),
+                "{}",
+                job.text
+            );
+        }
     }
 
     fn in_frame<R>(f: impl FnOnce(&egui::Context) -> R) -> R {
