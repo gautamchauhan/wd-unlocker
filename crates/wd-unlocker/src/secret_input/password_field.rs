@@ -14,14 +14,15 @@
 //!
 //! Copies made before input reaches the widget are outside its control: the windowing
 //! backend delivers each typed character as a short-lived one-character string, and a paste
-//! arrives as one string read from the clipboard.
+//! arrives as a string read from the clipboard, which egui itself copies a few times while
+//! passing the event along.
 
 use std::ops::Range;
 use std::time::Duration;
 
 use eframe::egui::{
     self, CursorIcon, Event, EventFilter, FontId, Key, Pos2, Rect, Sense, TextWrapMode, Vec2,
-    WidgetInfo, WidgetText, WidgetType,
+    WidgetInfo, WidgetText,
 };
 
 use super::SecretInput;
@@ -179,6 +180,8 @@ impl egui::Widget for PasswordField<'_> {
             Sense::hover()
         };
         let mut response = ui.interact(rect, id, sense);
+        // For screen readers: the hint as the label, and only the length as the value.
+        let hint_label = hint.text().to_owned();
         let text_rect = rect.shrink2(MARGIN);
 
         let now = ui.input(|i| i.time);
@@ -365,7 +368,17 @@ impl egui::Widget for PasswordField<'_> {
 
         state.had_focus = has_focus;
         ui.data_mut(|d| d.insert_temp(id, state));
-        response.widget_info(|| WidgetInfo::labeled(WidgetType::TextEdit, interactive, ""));
+        response.widget_info(|| {
+            let masked = "\u{2022}".repeat(len);
+            let mut info = WidgetInfo::text_edit(interactive, masked.clone(), masked);
+            info.label = Some(hint_label.clone());
+            info
+        });
+        // `widget_info` reports a plain text input; mark it as a password input, as egui's
+        // `TextEdit` does for password fields.
+        ui.ctx().accesskit_node_builder(id, |node| {
+            node.set_role(egui::accesskit::Role::PasswordInput);
+        });
         response
     }
 }
@@ -380,20 +393,24 @@ fn apply_event(
     let len = input.char_count();
     let selection = state.selection();
     match event {
-        Event::Text(text) if !text.is_empty() && text != "\n" && text != "\r" => {
+        // Enter and Tab arrive as key events. The windowing backend already drops control
+        // characters from text events; this makes sure none ever reach a password.
+        Event::Text(text) if !text.is_empty() && !text.chars().any(char::is_control) => {
             let applied = input.replace_chars(selection.clone(), text);
             if applied {
                 state.move_to(selection.start + text.chars().count(), false);
             }
             applied
         }
-        Event::Paste(pasted) => match input.paste(selection.clone(), pasted) {
-            Some(inserted) => {
-                state.move_to(selection.start + inserted, false);
-                inserted > 0 || !selection.is_empty()
+        Event::Paste(pasted) if !pasted.is_empty() => {
+            match input.paste(selection.clone(), pasted) {
+                Some(inserted) => {
+                    state.move_to(selection.start + inserted, false);
+                    inserted > 0 || !selection.is_empty()
+                }
+                None => false,
             }
-            None => false,
-        },
+        }
         Event::Key {
             key,
             pressed: true,
@@ -637,6 +654,129 @@ mod tests {
         out
     }
 
+    /// Text shapes, each clipped to the clip rect it is painted with (dropped when hidden).
+    fn visible_texts(output: &egui::FullOutput) -> Vec<(String, Rect)> {
+        fn collect(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => out.push((
+                    text.galley.text().to_string(),
+                    text.galley.rect.translate(text.pos.to_vec2()),
+                )),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            let mut texts = Vec::new();
+            collect(&clipped.shape, &mut texts);
+            out.extend(
+                texts
+                    .into_iter()
+                    .map(|(t, rect)| (t, rect.intersect(clipped.clip_rect)))
+                    .filter(|(_, rect)| rect.is_positive()),
+            );
+        }
+        out
+    }
+
+    fn key_event(key: Key, modifiers: Modifiers) -> Event {
+        Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    #[test]
+    fn several_events_in_one_frame_apply_in_order() {
+        let mut field = Field::focused();
+        field.frame(vec![
+            Event::Text("a".into()),
+            Event::Text("b".into()),
+            Event::Text("c".into()),
+            key_event(Key::ArrowLeft, NONE),
+            key_event(Key::Backspace, NONE),
+            Event::Text("X".into()),
+        ]);
+        assert_eq!(field.text(), "aXc");
+    }
+
+    #[test]
+    fn typed_control_characters_are_ignored() {
+        let mut field = Field::focused();
+        for text in ["a\nb", "\t", "\r", "\u{7f}", "x\u{1b}"] {
+            field.frame(vec![Event::Text(text.into())]);
+        }
+        assert_eq!(field.text(), "");
+    }
+
+    #[test]
+    fn an_empty_paste_changes_nothing() {
+        let mut field = Field::focused();
+        field.type_text("abc");
+        field.press(Key::A, Modifiers::COMMAND);
+        let frame = field.frame(vec![Event::Paste(String::new())]);
+        assert!(!frame.changed);
+        field.type_text("X");
+        assert_eq!(field.text(), "X", "the selection was kept");
+    }
+
+    #[test]
+    fn tab_moves_focus_to_the_next_field() {
+        let ctx = egui::Context::default();
+        let (first, second) = (egui::Id::new("first"), egui::Id::new("second"));
+        let mut inputs = [SecretInput::new(), SecretInput::new()];
+        let mut frame = |events: Vec<Event>| {
+            let raw = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let [a, b] = &mut inputs;
+                    ui.add(PasswordField::new(a, first));
+                    ui.add(PasswordField::new(b, second));
+                });
+            });
+        };
+        ctx.memory_mut(|m| m.request_focus(first));
+        frame(vec![]);
+        frame(vec![key_event(Key::Tab, NONE)]);
+        frame(vec![Event::Text("x".into())]);
+        assert!(ctx.memory(|m| m.has_focus(second)));
+        assert_eq!(inputs[0].as_str(), "");
+        assert_eq!(inputs[1].as_str(), "x");
+    }
+
+    #[test]
+    fn screen_readers_see_a_password_input_without_the_password() {
+        let mut field = Field::focused();
+        field.ctx.enable_accesskit();
+        field.type_text("secret");
+        let frame = field.frame(vec![]);
+        let update = frame
+            .output
+            .platform_output
+            .accesskit_update
+            .expect("accesskit is enabled");
+        let node_id = egui::accesskit::NodeId::from(field_id().value());
+        let (_, node) = update
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == node_id)
+            .expect("the field has an accessibility node");
+        assert_eq!(node.role(), egui::accesskit::Role::PasswordInput);
+        assert_eq!(node.label(), Some("Enter password"));
+        for (_, node) in &update.nodes {
+            for text in [node.value(), node.label()].into_iter().flatten() {
+                assert!(!text.contains("secret"), "{text:?}");
+            }
+        }
+    }
+
     #[test]
     fn typing_inserts_at_the_cursor_and_backspace_and_delete_edit_around_it() {
         let mut field = Field::focused();
@@ -750,6 +890,9 @@ mod tests {
                     .any(|c| matches!(c, egui::OutputCommand::CopyText(_))),
                 "no clipboard write"
             );
+            #[allow(deprecated)]
+            let copied = &frame.output.platform_output.copied_text;
+            assert!(copied.is_empty(), "no clipboard write");
         }
         assert_eq!(field.text(), "secret", "cut does not delete");
     }
@@ -902,25 +1045,20 @@ mod tests {
         field.type_text("abcdefghijklmnopqrstuvwxyz");
         let frame = field.frame(vec![]);
 
-        let drawn = texts(&frame.output);
-        let last = drawn
-            .iter()
-            .find(|(t, _)| t == "z")
-            .expect("last char drawn");
+        let visible = |output: &egui::FullOutput, glyph: &str| {
+            visible_texts(output)
+                .iter()
+                .any(|(t, rect)| t == glyph && frame.rect.contains_rect(*rect))
+        };
+        assert!(visible(&frame.output, "z"), "the cursor end is in view");
         assert!(
-            frame.rect.contains_rect(last.1),
-            "{:?} in {:?}",
-            last.1,
-            frame.rect
-        );
-        assert!(
-            drawn.iter().all(|(t, _)| t != "a"),
-            "characters scrolled out of view are not drawn"
+            !visible(&frame.output, "a"),
+            "the start scrolled out of view"
         );
 
         field.press(Key::Home, NONE);
-        let drawn = texts(&field.frame(vec![]).output);
-        assert!(drawn.iter().any(|(t, _)| t == "a"));
-        assert!(drawn.iter().all(|(t, _)| t != "z"));
+        let output = field.frame(vec![]).output;
+        assert!(visible(&output, "a"));
+        assert!(!visible(&output, "z"));
     }
 }

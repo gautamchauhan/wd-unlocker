@@ -4334,7 +4334,7 @@ impl eframe::App for WdUnlockerApp {
 }
 
 #[cfg(test)]
-mod app_residue_tests;
+mod app_tests;
 
 const APP_ICON_PNG: &[u8] =
     include_bytes!("../../../assets/icons/hicolor/128x128/apps/wd-unlocker.png");
