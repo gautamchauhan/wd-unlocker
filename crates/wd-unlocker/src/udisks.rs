@@ -29,7 +29,9 @@ pub fn validate_block_name(block_name: &str) -> Result<(), String> {
 
 pub fn udisks_block_object_path(block_name: &str) -> Result<String, String> {
     validate_block_name(block_name)?;
-    Ok(format!("/org/freedesktop/UDisks2/block_devices/{block_name}"))
+    Ok(format!(
+        "/org/freedesktop/UDisks2/block_devices/{block_name}"
+    ))
 }
 
 /// Ask UDisks2 (`org.freedesktop.UDisks2.Block.Rescan`) to trigger `BLKRRPART`
@@ -150,21 +152,34 @@ fn unescape_mount_path(raw: &str) -> String {
 fn query_single_volume(conn: &Connection, target_name: &str) -> Option<(VolumeInfo, bool)> {
     let object_path = udisks_block_object_path(target_name).ok()?;
 
-    let id_usage =
-        dbus_get_property(conn, &object_path, "org.freedesktop.UDisks2.Block", "IdUsage")
-            .and_then(|v| String::try_from(v).ok())
-            .unwrap_or_default();
+    let id_usage = dbus_get_property(
+        conn,
+        &object_path,
+        "org.freedesktop.UDisks2.Block",
+        "IdUsage",
+    )
+    .and_then(|v| String::try_from(v).ok())
+    .unwrap_or_default();
 
-    let label = dbus_get_property(conn, &object_path, "org.freedesktop.UDisks2.Block", "IdLabel")
-        .and_then(|v| String::try_from(v).ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let label = dbus_get_property(
+        conn,
+        &object_path,
+        "org.freedesktop.UDisks2.Block",
+        "IdLabel",
+    )
+    .and_then(|v| String::try_from(v).ok())
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty());
 
-    let fs_type =
-        dbus_get_property(conn, &object_path, "org.freedesktop.UDisks2.Block", "IdType")
-            .and_then(|v| String::try_from(v).ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+    let fs_type = dbus_get_property(
+        conn,
+        &object_path,
+        "org.freedesktop.UDisks2.Block",
+        "IdType",
+    )
+    .and_then(|v| String::try_from(v).ok())
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty());
 
     let hint_ignore = dbus_get_property(
         conn,
@@ -189,7 +204,11 @@ fn query_single_volume(conn: &Connection, target_name: &str) -> Option<(VolumeIn
                 None => &bytes[..],
             };
             let s = String::from_utf8(trimmed.to_vec()).ok()?;
-            if s.is_empty() { None } else { Some(s) }
+            if s.is_empty() {
+                None
+            } else {
+                Some(s)
+            }
         })
     });
 

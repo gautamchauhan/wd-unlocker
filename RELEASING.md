@@ -25,6 +25,7 @@ Update release metadata:
 Run full local verification:
 
 ```bash
+cargo fmt --all -- --check
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo build --release --workspace

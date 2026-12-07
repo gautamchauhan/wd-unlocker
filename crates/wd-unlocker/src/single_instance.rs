@@ -68,9 +68,7 @@ fn ensure_private_runtime_dir(uid: u32) -> Option<PathBuf> {
     // owned by uid, and not group/world accessible).
     let fallback = PathBuf::from(format!("/tmp/wd-unlocker-{uid}"));
     if !fallback.exists() {
-        let _ = fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&fallback);
+        let _ = fs::DirBuilder::new().mode(0o700).create(&fallback);
     }
     if verify_private_dir(&fallback, uid) {
         Some(fallback)
@@ -173,10 +171,8 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "wd_unlocker_si_{}_{nanos}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("wd_unlocker_si_{}_{nanos}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         let uid = unsafe { libc::geteuid() };
 
@@ -207,10 +203,7 @@ mod tests {
 
         // Dropping the primary releases the lock for a future instance.
         drop(primary);
-        assert!(matches!(
-            acquire_in(&dir, uid),
-            InstanceAcquire::Primary(_)
-        ));
+        assert!(matches!(acquire_in(&dir, uid), InstanceAcquire::Primary(_)));
 
         let _ = fs::remove_dir_all(&dir);
     }

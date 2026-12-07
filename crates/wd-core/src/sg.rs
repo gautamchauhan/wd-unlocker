@@ -188,7 +188,9 @@ impl SgDevice {
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(path)
             .map_err(|e| match e.kind() {
-                ErrorKind::PermissionDenied => ProtocolError::PermissionDeniedOpen(path.to_string()),
+                ErrorKind::PermissionDenied => {
+                    ProtocolError::PermissionDeniedOpen(path.to_string())
+                }
                 ErrorKind::NotFound => ProtocolError::DeviceNotFound(path.to_string()),
                 _ => ProtocolError::Io(e),
             })?;
@@ -315,7 +317,10 @@ impl SgDevice {
         for attempt in 0..=MAX_UA_RETRIES {
             match self.execute_once(direction, cdb, data_ptr, data_len) {
                 Err(ProtocolError::ScsiCheckCondition {
-                    sense: Some(ScsiSense { sense_key: 0x06, .. }),
+                    sense:
+                        Some(ScsiSense {
+                            sense_key: 0x06, ..
+                        }),
                     ..
                 }) if attempt < MAX_UA_RETRIES => {
                     // Unit Attention (0x06) means the command was not executed; retry.
@@ -362,7 +367,10 @@ mod tests {
 
     #[test]
     fn validate_sg_path_accepts_and_rejects() {
-        assert_eq!(validate_sg_path("/dev/sg0").unwrap(), ("sg0".to_string(), 0));
+        assert_eq!(
+            validate_sg_path("/dev/sg0").unwrap(),
+            ("sg0".to_string(), 0)
+        );
         assert_eq!(
             validate_sg_path("/dev/sg12").unwrap(),
             ("sg12".to_string(), 12)
@@ -431,10 +439,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "wd_sg_sysfs_{}_{nanos}",
-            std::process::id()
-        ));
+        let root = std::env::temp_dir().join(format!("wd_sg_sysfs_{}_{nanos}", std::process::id()));
         let dev = root.join("class/scsi_generic/sg0/device");
         fs::create_dir_all(&dev).unwrap();
         fs::write(dev.join("type"), "0\n").unwrap();

@@ -285,8 +285,14 @@ mod tests {
 
     #[test]
     fn portal_color_scheme_resolution() {
-        assert_eq!(resolve_portal_color_scheme(Some(1), None, None, None), Some(true));
-        assert_eq!(resolve_portal_color_scheme(Some(2), None, None, None), Some(false));
+        assert_eq!(
+            resolve_portal_color_scheme(Some(1), None, None, None),
+            Some(true)
+        );
+        assert_eq!(
+            resolve_portal_color_scheme(Some(2), None, None, None),
+            Some(false)
+        );
         assert_eq!(
             resolve_portal_color_scheme(Some(0), None, Some("default"), Some("Yaru")),
             Some(false)
@@ -300,7 +306,12 @@ mod tests {
             Some(true)
         );
         assert_eq!(
-            resolve_portal_color_scheme(Some(0), Some("Adwaita:dark"), Some("default"), Some("Yaru")),
+            resolve_portal_color_scheme(
+                Some(0),
+                Some("Adwaita:dark"),
+                Some("default"),
+                Some("Yaru")
+            ),
             Some(true)
         );
         assert_eq!(resolve_portal_color_scheme(None, None, None, None), None);
@@ -317,7 +328,9 @@ mod tests {
             Some(true)
         );
         assert_eq!(
-            parse_gtk_settings_ini("[Settings]\ngtk-application-prefer-dark-theme=0\ngtk-theme-name=Yaru-dark\n"),
+            parse_gtk_settings_ini(
+                "[Settings]\ngtk-application-prefer-dark-theme=0\ngtk-theme-name=Yaru-dark\n"
+            ),
             Some(false)
         );
         assert_eq!(
