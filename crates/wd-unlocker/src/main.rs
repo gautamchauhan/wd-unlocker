@@ -12,6 +12,12 @@ use gui::{GuiOptions, PreviewMode, ThemeOverride};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Shown wherever a hardware password is set or changed: Western Digital hardware encryption
+/// offers no way to recover the data (a factory/PSID reset erases it), so a forgotten
+/// password means the drive's data is lost.
+pub const PASSWORD_LOSS_WARNING: &str =
+    "If you forget this password, the data on this drive cannot be recovered. Store it somewhere safe.";
+
 pub fn print_usage() {
     println!(
         "\

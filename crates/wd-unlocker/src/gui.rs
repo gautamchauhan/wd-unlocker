@@ -379,6 +379,30 @@ impl Drop for WdUnlockerApp {
     }
 }
 
+/// The data-loss warning on its own, for panels that set a new password.
+fn password_loss_warning_job(palette: &WdPalette) -> egui::text::LayoutJob {
+    egui::text::LayoutJob::single_section(
+        crate::PASSWORD_LOSS_WARNING.to_owned(),
+        egui::TextFormat::simple(bold_font(12.0), palette.text_primary),
+    )
+}
+
+/// Intro text for the Set Hardware Password panel, ending with the data-loss warning.
+fn set_password_intro(palette: &WdPalette) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        "Your drive stays accessible now and will require this password on next reconnect.\n",
+        0.0,
+        egui::TextFormat::simple(regular_font(12.0), palette.text_secondary),
+    );
+    job.append(
+        crate::PASSWORD_LOSS_WARNING,
+        0.0,
+        egui::TextFormat::simple(bold_font(12.0), palette.text_primary),
+    );
+    job
+}
+
 fn bold_font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("bold".into()))
 }
@@ -2977,13 +3001,7 @@ impl eframe::App for WdUnlockerApp {
                                 .color(palette.text_primary),
                         );
                         body_ui.add_space(2.0);
-                        body_ui.label(
-                            RichText::new(
-                                "Your drive stays accessible now and will require this password on next reconnect.",
-                            )
-                            .font(regular_font(12.0))
-                            .color(palette.text_secondary),
-                        );
+                        body_ui.add(egui::Label::new(set_password_intro(&palette)).wrap());
                         body_ui.add_space(12.0);
 
                         let hint_has_unsafe = hint_has_unsafe_chars(&self.hint_input);
@@ -3277,6 +3295,8 @@ impl eframe::App for WdUnlockerApp {
                                 .font(bold_font(14.5))
                                 .color(palette.text_primary),
                         );
+                        body_ui.add_space(2.0);
+                        body_ui.add(egui::Label::new(password_loss_warning_job(&palette)).wrap());
                         body_ui.add_space(5.0);
 
                         let hint_has_unsafe = hint_has_unsafe_chars(&self.hint_input);
@@ -4541,6 +4561,36 @@ mod tests {
         // Center pixel inside the icon should be opaque
         let center_idx = (64 * 128 + 64) * 4;
         assert_eq!(icon.rgba[center_idx + 3], 255);
+    }
+
+    #[test]
+    fn set_password_intro_warns_that_a_forgotten_password_loses_data() {
+        for dark in [false, true] {
+            let job = set_password_intro(&WdPalette::for_mode(dark));
+            assert!(
+                job.text.contains(crate::PASSWORD_LOSS_WARNING),
+                "{}",
+                job.text
+            );
+            // The warning is its own bold section, on its own line.
+            assert_eq!(job.sections.len(), 2);
+            assert_eq!(job.sections[1].format.font_id, bold_font(12.0));
+            assert!(job
+                .text
+                .contains(&format!("\n{}", crate::PASSWORD_LOSS_WARNING)));
+        }
+    }
+
+    #[test]
+    fn password_loss_warning_job_is_the_bold_warning() {
+        for dark in [false, true] {
+            let job = password_loss_warning_job(&WdPalette::for_mode(dark));
+            assert_eq!(job.text, crate::PASSWORD_LOSS_WARNING);
+            assert!(job
+                .sections
+                .iter()
+                .all(|section| section.format.font_id == bold_font(12.0)));
+        }
     }
 
     fn in_frame<R>(f: impl FnOnce(&egui::Context) -> R) -> R {
