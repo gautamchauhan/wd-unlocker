@@ -253,7 +253,7 @@ impl WdPalette {
                 secondary_hover: Color32::from_rgb(36, 50, 72),
                 text_primary: Color32::from_rgb(240, 245, 252),
                 text_secondary: Color32::from_rgb(154, 170, 194),
-                text_muted: Color32::from_rgb(104, 120, 145),
+                text_muted: Color32::from_rgb(126, 142, 167),
                 divider: Color32::from_rgb(30, 42, 60),
                 success: Color32::from_rgb(48, 212, 124),
                 success_bg: Color32::from_rgba_unmultiplied(48, 212, 124, 24),
@@ -288,7 +288,7 @@ impl WdPalette {
                 secondary_hover: Color32::from_rgb(215, 225, 238),
                 text_primary: Color32::from_rgb(16, 26, 42),
                 text_secondary: Color32::from_rgb(72, 89, 114),
-                text_muted: Color32::from_rgb(116, 132, 156),
+                text_muted: Color32::from_rgb(92, 106, 128),
                 divider: Color32::from_rgb(216, 225, 237),
                 success: Color32::from_rgb(18, 138, 75),
                 success_bg: Color32::from_rgba_unmultiplied(18, 138, 75, 20),
@@ -4425,6 +4425,57 @@ pub fn run_gui(opts: GuiOptions) -> Result<(), eframe::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// WCAG 2.1 contrast ratio between two opaque colors.
+    fn contrast_ratio(a: Color32, b: Color32) -> f32 {
+        fn luminance(c: Color32) -> f32 {
+            let channel = |v: u8| {
+                let v = f32::from(v) / 255.0;
+                if v <= 0.039_28 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
+        }
+        let (hi, lo) = {
+            let (la, lb) = (luminance(a), luminance(b));
+            if la > lb {
+                (la, lb)
+            } else {
+                (lb, la)
+            }
+        };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn palette_text_meets_wcag_aa_contrast_on_every_surface() {
+        for dark in [false, true] {
+            let p = WdPalette::for_mode(dark);
+            let surfaces = [
+                ("bg", p.bg),
+                ("card_bg", p.card_bg),
+                ("chip_bg", p.chip_bg),
+                ("recessed_bg", p.recessed_bg),
+                ("input_bg", p.input_bg),
+            ];
+            for (text_name, text) in [
+                ("text_primary", p.text_primary),
+                ("text_secondary", p.text_secondary),
+                ("text_muted", p.text_muted),
+            ] {
+                for (surface_name, surface) in surfaces {
+                    let ratio = contrast_ratio(text, surface);
+                    assert!(
+                        ratio >= 4.5,
+                        "{text_name} on {surface_name} (dark={dark}) is {ratio:.2}:1, below 4.5:1"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn app_icon_decodes_clean_rgba() {
