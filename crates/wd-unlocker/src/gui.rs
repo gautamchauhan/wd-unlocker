@@ -5,6 +5,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use eframe::egui::TextBuffer as _;
 use eframe::egui::{
     self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Pos2, Rect,
     RichText, Sense, Stroke, StrokeKind, Vec2,
@@ -13,7 +14,7 @@ use wd_core::detect::{detect_wd_drives, DetectedDrive};
 use wd_core::format_size;
 use wd_core::ipc::{
     change_drive_password, disable_drive_password, probe_drive, set_drive_password, unlock_drive,
-    ErrorKind, HelperError, ProbeResult,
+    ErrorKind, HelperError, ProbeResult, MAX_PASSWORD_BYTES,
 };
 use wd_core::protocol::{
     normalize_and_validate_hint, ChangePasswordOutcome, CipherId, DisablePasswordOutcome,
@@ -21,6 +22,7 @@ use wd_core::protocol::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::secret_input::SecretInput;
 use crate::single_instance::{self, InstanceAcquire, SingleInstanceGuard};
 use crate::theme;
 use crate::udisks::{self, VolumeInfo};
@@ -340,12 +342,12 @@ struct WdUnlockerApp {
     drives: Vec<DriveEntry>,
     selected_idx: usize,
     active_panel: ActivePanel,
-    password: Zeroizing<String>,
+    password: SecretInput,
     show_password: bool,
     focus_password_next_frame: bool,
-    current_password: Zeroizing<String>,
-    new_password: Zeroizing<String>,
-    confirm_password: Zeroizing<String>,
+    current_password: SecretInput,
+    new_password: SecretInput,
+    confirm_password: SecretInput,
     hint_input: String,
     initial_hint: Option<String>,
     show_new_password: bool,
@@ -609,12 +611,12 @@ impl WdUnlockerApp {
             });
         }
 
-        let mut initial_password = Zeroizing::new(String::with_capacity(256));
+        let mut initial_password = SecretInput::new();
         if matches!(
             opts.preview,
             Some(PreviewMode::LockedFilled | PreviewMode::LockedError)
         ) {
-            initial_password.push_str("preview-pass");
+            initial_password.replace_with("preview-pass");
         }
         let initial_banner = match opts.preview {
             Some(PreviewMode::LockedError) => Some((
@@ -634,23 +636,23 @@ impl WdUnlockerApp {
             Some(PreviewMode::DisablePassword) => ActivePanel::DisablePassword,
             _ => ActivePanel::Main,
         };
-        let mut initial_current_pw = Zeroizing::new(String::with_capacity(256));
-        let mut initial_new_pw = Zeroizing::new(String::with_capacity(256));
-        let mut initial_confirm_pw = Zeroizing::new(String::with_capacity(256));
+        let mut initial_current_pw = SecretInput::new();
+        let mut initial_new_pw = SecretInput::new();
+        let mut initial_confirm_pw = SecretInput::new();
         let mut initial_hint_text = String::new();
         let mut initial_hint_opt = None;
         if opts.preview == Some(PreviewMode::SetPassword) {
-            initial_new_pw.push_str("preview-pass");
-            initial_confirm_pw.push_str("preview-pass");
+            initial_new_pw.replace_with("preview-pass");
+            initial_confirm_pw.replace_with("preview-pass");
             initial_hint_text.push_str("My favorite mountain trail");
         } else if opts.preview == Some(PreviewMode::ChangePassword) {
-            initial_current_pw.push_str("current-pass");
-            initial_new_pw.push_str("updated-pass");
-            initial_confirm_pw.push_str("updated-pass");
+            initial_current_pw.replace_with("current-pass");
+            initial_new_pw.replace_with("updated-pass");
+            initial_confirm_pw.replace_with("updated-pass");
             initial_hint_text.push_str("My favorite mountain trail");
             initial_hint_opt = Some("My favorite mountain trail".to_string());
         } else if opts.preview == Some(PreviewMode::DisablePassword) {
-            initial_current_pw.push_str("current-pass");
+            initial_current_pw.replace_with("current-pass");
         }
 
         let mut app = Self {
@@ -2877,7 +2879,7 @@ impl eframe::App for WdUnlockerApp {
                                     |ui| {
                                         let edit_w = (ui.available_width() - 34.0).max(120.0);
                                         let resp = ui.add(
-                                            egui::TextEdit::singleline(&mut *self.new_password)
+                                            egui::TextEdit::singleline(&mut self.new_password)
                                                 .id(new_pw_id)
                                                 .frame(false)
                                                 .password(!self.show_new_password)
@@ -2976,7 +2978,7 @@ impl eframe::App for WdUnlockerApp {
                                     |ui| {
                                         let edit_w = (ui.available_width() - 4.0).max(120.0);
                                         let resp = ui.add(
-                                            egui::TextEdit::singleline(&mut *self.confirm_password)
+                                            egui::TextEdit::singleline(&mut self.confirm_password)
                                                 .id(confirm_id)
                                                 .frame(false)
                                                 .password(!self.show_new_password)
@@ -3171,7 +3173,7 @@ impl eframe::App for WdUnlockerApp {
                                     |ui| {
                                         let edit_w = (ui.available_width() - 32.0).max(120.0);
                                         let resp = ui.add(
-                                            egui::TextEdit::singleline(&mut *self.current_password)
+                                            egui::TextEdit::singleline(&mut self.current_password)
                                                 .id(cur_pw_id)
                                                 .frame(false)
                                                 .password(!self.show_new_password)
@@ -3249,7 +3251,7 @@ impl eframe::App for WdUnlockerApp {
                                     |ui| {
                                         let edit_w = (ui.available_width() - 4.0).max(120.0);
                                         let resp = ui.add(
-                                            egui::TextEdit::singleline(&mut *self.new_password)
+                                            egui::TextEdit::singleline(&mut self.new_password)
                                                 .id(new_pw_id)
                                                 .frame(false)
                                                 .password(!self.show_new_password)
@@ -3330,7 +3332,7 @@ impl eframe::App for WdUnlockerApp {
                                     |ui| {
                                         let edit_w = (ui.available_width() - 4.0).max(120.0);
                                         let resp = ui.add(
-                                            egui::TextEdit::singleline(&mut *self.confirm_password)
+                                            egui::TextEdit::singleline(&mut self.confirm_password)
                                                 .id(confirm_id)
                                                 .frame(false)
                                                 .password(!self.show_new_password)
@@ -3547,7 +3549,7 @@ impl eframe::App for WdUnlockerApp {
                                     |ui| {
                                         let edit_w = (ui.available_width() - 32.0).max(120.0);
                                         let resp = ui.add(
-                                            egui::TextEdit::singleline(&mut *self.current_password)
+                                            egui::TextEdit::singleline(&mut self.current_password)
                                                 .id(cur_pw_id)
                                                 .frame(false)
                                                 .password(!self.show_new_password)
@@ -3680,7 +3682,7 @@ impl eframe::App for WdUnlockerApp {
                                     egui::Layout::left_to_right(egui::Align::Center),
                                     |ui| {
                                         let edit_w = (ui.available_width() - 34.0).max(120.0);
-                                        let edit = egui::TextEdit::singleline(&mut *self.password)
+                                        let edit = egui::TextEdit::singleline(&mut self.password)
                                             .id(input_id)
                                             .frame(false)
                                             .password(!self.show_password)
@@ -4220,6 +4222,22 @@ impl eframe::App for WdUnlockerApp {
             self.start_rescan(ctx);
         } else if let Some(part_name) = submit_open_part {
             self.start_open_files(ctx, part_name);
+        }
+
+        // Password fields refuse edits past MAX_PASSWORD_BYTES; tell the user why the paste
+        // or keystroke had no effect. Check every field so all flags are reset.
+        let rejected = [
+            &mut self.password,
+            &mut self.current_password,
+            &mut self.new_password,
+            &mut self.confirm_password,
+        ]
+        .map(SecretInput::take_rejected_oversize);
+        if rejected.contains(&true) {
+            self.status_banner = Some((
+                StatusTone::Error,
+                format!("Password is too long (maximum {MAX_PASSWORD_BYTES} bytes)."),
+            ));
         }
 
         self.handle_screenshot_lifecycle(ctx);

@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - **Hardened secret memory zeroization:** upgraded `sha2` to `0.11` with its `zeroize` feature (`Sha256` state and block buffer zeroized on drop, writing digests directly into `Zeroizing<[u8; 32]>` via `finalize_into_reset`, raising MSRV to Rust 1.88) and replaced growing stdin/IPC secret buffers with fixed-capacity pre-allocated `Zeroizing<Vec<u8>>` buffers that never reallocate.
+- **Fixed-capacity GUI password fields:** the GUI's four password inputs now use a `SecretInput` buffer (`crates/wd-unlocker/src/secret_input.rs`) that implements `egui::TextBuffer`, is pre-allocated to `MAX_PASSWORD_BYTES`, and refuses edits that would exceed it, so typing or pasting can never reallocate and leave unzeroized copies of a password on the heap. Oversized edits are rejected whole (never silently truncated) and the user sees "Password is too long (maximum 4096 bytes)."
 - Sanitized built-in GUI preview fixture data in `crates/wd-unlocker/src/gui.rs` to use generic placeholder serial, volume label, and mount path.
 - Hardened `install.sh` and `uninstall.sh` for clean `shellcheck` compliance.
 
