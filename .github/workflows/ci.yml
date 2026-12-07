@@ -54,11 +54,15 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # `bash -n a b` parses only `a` (the rest become its arguments), so check each script.
       - name: Check bash syntax
-        run: bash -n install.sh uninstall.sh
+        run: |
+          for script in install.sh uninstall.sh scripts/package-release.sh; do
+            bash -n "$script"
+          done
 
       - name: Lint shell scripts with shellcheck
-        run: shellcheck install.sh uninstall.sh
+        run: shellcheck install.sh uninstall.sh scripts/package-release.sh
 
       - name: Validate udev rule invariants
         run: |
