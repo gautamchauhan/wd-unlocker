@@ -10,8 +10,12 @@ use zeroize::{Zeroize, Zeroizing};
 ///
 /// egui's `TextBuffer` implementation for `String` grows the buffer on demand, which frees
 /// each previous heap allocation without zeroizing it. This buffer instead refuses any edit
-/// that would exceed its fixed capacity, so typed or pasted secrets always stay in the single
-/// allocation that is zeroized when the field is cleared or dropped.
+/// that would exceed its fixed capacity, so the field's own storage is never reallocated and
+/// is zeroized when the field is cleared or dropped.
+///
+/// This does not cover copies that egui's `TextEdit` makes internally, outside the
+/// `TextBuffer` interface: a per-frame copy of the text, undo-history snapshots, and the
+/// plaintext layout when the password is shown (tracked in issue #41).
 ///
 /// Oversized edits are rejected whole rather than truncated, so a long pasted password is
 /// never silently replaced by a prefix of itself (which would then be set as the drive
