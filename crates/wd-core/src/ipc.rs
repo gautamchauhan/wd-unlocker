@@ -826,8 +826,10 @@ mod tests {
 
     #[test]
     fn drive_ops_reject_oversized_passwords_before_device_access() {
-        // Nonexistent node: without the length check these calls would reach the helper or
-        // device layer and fail with a device error instead of InvalidInput.
+        // Nonexistent node: without the upfront length check these calls fall through to the
+        // helper or device layer (HelperNotFound on CI, where no helper is installed, or a
+        // device error) instead of InvalidInput. A locally installed helper that already
+        // includes this fix would also answer InvalidInput, so CI is the authoritative run.
         let sg = "/dev/sg4294967295";
         let over = || Zeroizing::new("a".repeat(MAX_PASSWORD_BYTES + 1));
         let ok = || Zeroizing::new("pw".to_string());
