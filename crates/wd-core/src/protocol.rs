@@ -476,6 +476,16 @@ pub fn derive_password_hash(
     hash
 }
 
+/// Reject empty passwords and passwords longer than [`MAX_PASSWORD_BYTES`]. Callers outside
+/// this module (`wd-core::ipc`, `wd-unlocker-helper`) use it to reject bad input before
+/// launching the helper or opening a device.
+pub fn validate_password_input(password: &str) -> Result<(), ProtocolError> {
+    if password.is_empty() {
+        return Err(ProtocolError::PasswordEmpty);
+    }
+    validate_password_length(password)
+}
+
 /// Reject passwords longer than [`MAX_PASSWORD_BYTES`] (measured in UTF-8 bytes).
 pub fn validate_password_length(password: &str) -> Result<(), ProtocolError> {
     if password.len() > MAX_PASSWORD_BYTES {
