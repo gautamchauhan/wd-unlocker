@@ -13,6 +13,10 @@ pub const DEFAULT_HASH_ITERATIONS: u32 = 1000;
 pub const DEFAULT_SALT: &str = "WDC.";
 pub const MAX_SALT_UTF16_UNITS: usize = 4;
 pub const MAX_HINT_UTF16_UNITS: usize = 101;
+/// Maximum accepted byte length for a single password (4 KiB). Every password operation
+/// in this module rejects longer passwords before issuing any SCSI command, so the limit
+/// holds for direct root callers and `wd-unlocker-helper` alike.
+pub const MAX_PASSWORD_BYTES: usize = 4 * 1024;
 const PASS_FLAG_CHANGE: u8 = 0x00;
 const PASS_FLAG_OLD_DEFAULT: u8 = 0x01;
 const PASS_FLAG_NEW_DEFAULT: u8 = 0x10;
@@ -224,6 +228,9 @@ pub enum ProtocolError {
 
     #[error("Password cannot be empty")]
     PasswordEmpty,
+
+    #[error("Password is too long (maximum {MAX_PASSWORD_BYTES} bytes)")]
+    PasswordTooLong,
 
     #[error("Password hint is too long (maximum {MAX_HINT_UTF16_UNITS} UTF-16 code units)")]
     HintTooLong,
@@ -469,10 +476,19 @@ pub fn derive_password_hash(
     hash
 }
 
+/// Reject passwords longer than [`MAX_PASSWORD_BYTES`] (measured in UTF-8 bytes).
+pub fn validate_password_length(password: &str) -> Result<(), ProtocolError> {
+    if password.len() > MAX_PASSWORD_BYTES {
+        return Err(ProtocolError::PasswordTooLong);
+    }
+    Ok(())
+}
+
 pub fn unlock<T: ScsiTransport>(
     transport: &mut T,
     password: &str,
 ) -> Result<UnlockOutcome, ProtocolError> {
+    validate_password_length(password)?;
     let status = get_encryption_status(transport)?;
     match status.security_status {
         SecurityStatus::NoLock | SecurityStatus::Unlocked => {
@@ -584,6 +600,7 @@ pub fn set_password<T: ScsiTransport>(
     if new_password.is_empty() {
         return Err(ProtocolError::PasswordEmpty);
     }
+    validate_password_length(new_password)?;
     let normalized_hint = normalize_and_validate_hint(hint)?;
 
     let status = get_encryption_status(transport)?;
@@ -686,6 +703,8 @@ pub fn change_password<T: ScsiTransport>(
     if current_password.is_empty() || new_password.is_empty() {
         return Err(ProtocolError::PasswordEmpty);
     }
+    validate_password_length(current_password)?;
+    validate_password_length(new_password)?;
     let target_hint: Option<Option<String>> = match hint_update {
         HintUpdate::Keep => None,
         HintUpdate::Clear => Some(None),
@@ -761,6 +780,7 @@ pub fn disable_password<T: ScsiTransport>(
     transport: &mut T,
     current_password: &str,
 ) -> Result<DisablePasswordOutcome, ProtocolError> {
+    validate_password_length(current_password)?;
     let status = get_encryption_status(transport)?;
     match status.security_status {
         SecurityStatus::NoLock => return Ok(DisablePasswordOutcome::AlreadyDisabled),
@@ -1972,6 +1992,54 @@ mod tests {
             Err(ProtocolError::UnsupportedCipher(CipherId::Unknown(0xFF)))
         ));
         mock_bad_cipher.assert_exhausted();
+    }
+
+    #[test]
+    fn password_ops_reject_oversized_passwords_before_any_scsi_command() {
+        let ascii_over = "a".repeat(MAX_PASSWORD_BYTES + 1);
+        // 1025 four-byte chars: well under MAX_PASSWORD_BYTES chars, but over it in bytes.
+        let multibyte_over = "\u{1F511}".repeat(MAX_PASSWORD_BYTES / 4 + 1);
+        assert!(multibyte_over.chars().count() < MAX_PASSWORD_BYTES);
+
+        for too_long in [ascii_over.as_str(), multibyte_over.as_str()] {
+            // No mock steps: issuing any SCSI command would panic.
+            let mut mock = MockTransport::new(vec![]);
+            assert!(matches!(
+                unlock(&mut mock, too_long),
+                Err(ProtocolError::PasswordTooLong)
+            ));
+            assert!(matches!(
+                set_password(&mut mock, too_long, None),
+                Err(ProtocolError::PasswordTooLong)
+            ));
+            assert!(matches!(
+                change_password(&mut mock, too_long, "new", &HintUpdate::Keep),
+                Err(ProtocolError::PasswordTooLong)
+            ));
+            assert!(matches!(
+                change_password(&mut mock, "old", too_long, &HintUpdate::Keep),
+                Err(ProtocolError::PasswordTooLong)
+            ));
+            assert!(matches!(
+                disable_password(&mut mock, too_long),
+                Err(ProtocolError::PasswordTooLong)
+            ));
+            mock.assert_exhausted();
+        }
+    }
+
+    #[test]
+    fn password_ops_accept_passwords_of_exactly_max_bytes() {
+        let exact = "a".repeat(MAX_PASSWORD_BYTES);
+        let mut mock = MockTransport::new(vec![MockStep::Read {
+            expected_opcode: 0xC0,
+            response: Ok(build_status_bytes(0x02, 0x28)),
+        }]);
+        assert!(matches!(
+            unlock(&mut mock, &exact),
+            Ok(UnlockOutcome::AlreadyUnlocked)
+        ));
+        mock.assert_exhausted();
     }
 
     #[test]

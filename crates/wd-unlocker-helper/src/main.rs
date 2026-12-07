@@ -10,6 +10,10 @@ use wd_core::sg::SgDevice;
 use zeroize::{Zeroize, Zeroizing};
 
 fn handle_request(req: HelperRequest) -> HelperResponse {
+    // Reject invalid input (e.g. oversized passwords) before opening any device.
+    if let Err(err) = req.validate() {
+        return HelperResponse::Error(err);
+    }
     match req {
         HelperRequest::Probe { sg_device } => match SgDevice::open_wd_sg(&sg_device) {
             Ok(mut dev) => match protocol::probe(&mut dev) {
@@ -166,6 +170,51 @@ mod tests {
     use std::io::Cursor;
     use wd_core::ipc::MAX_PASSWORD_BYTES;
     use wd_core::protocol::{HintUpdate, MAX_HINT_UTF16_UNITS};
+
+    #[test]
+    fn handle_request_rejects_oversized_passwords_before_opening_device() {
+        // Nonexistent node: without upfront validation the helper would fail on the device
+        // instead of rejecting the oversized password.
+        let sg = || "/dev/sg4294967295".to_string();
+        let over = || Zeroizing::new("a".repeat(MAX_PASSWORD_BYTES + 1));
+        let ok = || Zeroizing::new("pw".to_string());
+
+        let requests = [
+            HelperRequest::Unlock {
+                sg_device: sg(),
+                password: over(),
+            },
+            HelperRequest::SetPassword {
+                sg_device: sg(),
+                new_password: over(),
+                hint: None,
+            },
+            HelperRequest::ChangePassword {
+                sg_device: sg(),
+                current_password: over(),
+                new_password: ok(),
+                hint_update: HintUpdate::Keep,
+            },
+            HelperRequest::ChangePassword {
+                sg_device: sg(),
+                current_password: ok(),
+                new_password: over(),
+                hint_update: HintUpdate::Keep,
+            },
+            HelperRequest::DisablePassword {
+                sg_device: sg(),
+                current_password: over(),
+            },
+        ];
+        for req in requests {
+            match handle_request(req) {
+                HelperResponse::Error(err) => {
+                    assert_eq!(err.kind, ErrorKind::InvalidInput, "{err:?}")
+                }
+                other => panic!("expected InvalidInput error, got {other:?}"),
+            }
+        }
+    }
 
     #[test]
     fn read_request_accepts_worst_case_change_password_within_limit() {
