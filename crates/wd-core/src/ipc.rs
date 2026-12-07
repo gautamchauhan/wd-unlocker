@@ -16,8 +16,7 @@ use crate::protocol::{
 };
 use crate::sg::SgDevice;
 
-/// Maximum accepted byte length for a single password input (4 KiB).
-pub const MAX_PASSWORD_BYTES: usize = 4 * 1024;
+pub use crate::protocol::MAX_PASSWORD_BYTES;
 /// Maximum JSON request size accepted on `wd-unlocker-helper` stdin (64 KiB).
 /// Sized to accommodate two `MAX_PASSWORD_BYTES` passwords plus a maximum-length
 /// hint even under worst-case 6x JSON `\u00XX` escaping and envelope framing.
@@ -143,6 +142,30 @@ impl fmt::Debug for HelperRequest {
     }
 }
 
+impl HelperRequest {
+    /// Validate request inputs that can be checked without touching a device (currently
+    /// every password against [`MAX_PASSWORD_BYTES`]).
+    pub fn validate(&self) -> Result<(), HelperError> {
+        let passwords: &[&Zeroizing<String>] = match self {
+            Self::Probe { .. } => &[],
+            Self::Unlock { password, .. } => &[password],
+            Self::SetPassword { new_password, .. } => &[new_password],
+            Self::ChangePassword {
+                current_password,
+                new_password,
+                ..
+            } => &[current_password, new_password],
+            Self::DisablePassword {
+                current_password, ..
+            } => &[current_password],
+        };
+        for password in passwords {
+            crate::protocol::validate_password_length(password)?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorKind {
@@ -187,6 +210,7 @@ impl From<ProtocolError> for HelperError {
             ProtocolError::UnlockBlocked => ErrorKind::UnlockBlocked,
             ProtocolError::UnsupportedCipher(_) => ErrorKind::UnsupportedCipher,
             ProtocolError::PasswordEmpty
+            | ProtocolError::PasswordTooLong
             | ProtocolError::HintTooLong
             | ProtocolError::InvalidHint => ErrorKind::InvalidInput,
             ProtocolError::PasswordAlreadySet => ErrorKind::PasswordAlreadySet,
@@ -434,6 +458,7 @@ pub fn unlock_drive(
     sg_device: &str,
     password: Zeroizing<String>,
 ) -> Result<UnlockOutcome, HelperError> {
+    crate::protocol::validate_password_length(&password)?;
     if running_as_root() {
         let mut dev = SgDevice::open_wd_sg(sg_device)?;
         let outcome = crate::protocol::unlock(&mut dev, &password)?;
@@ -459,6 +484,7 @@ pub fn set_drive_password(
     new_password: Zeroizing<String>,
     hint: Option<String>,
 ) -> Result<SetPasswordOutcome, HelperError> {
+    crate::protocol::validate_password_length(&new_password)?;
     if running_as_root() {
         let mut dev = SgDevice::open_wd_sg(sg_device)?;
         let outcome = crate::protocol::set_password(&mut dev, &new_password, hint.as_deref())?;
@@ -486,6 +512,8 @@ pub fn change_drive_password(
     new_password: Zeroizing<String>,
     hint_update: HintUpdate,
 ) -> Result<ChangePasswordOutcome, HelperError> {
+    crate::protocol::validate_password_length(&current_password)?;
+    crate::protocol::validate_password_length(&new_password)?;
     if running_as_root() {
         let mut dev = SgDevice::open_wd_sg(sg_device)?;
         let outcome = crate::protocol::change_password(
@@ -517,6 +545,7 @@ pub fn disable_drive_password(
     sg_device: &str,
     current_password: Zeroizing<String>,
 ) -> Result<DisablePasswordOutcome, HelperError> {
+    crate::protocol::validate_password_length(&current_password)?;
     if running_as_root() {
         let mut dev = SgDevice::open_wd_sg(sg_device)?;
         let outcome = crate::protocol::disable_password(&mut dev, &current_password)?;
@@ -793,6 +822,30 @@ mod tests {
         let err = call_helper(&oversized).unwrap_err();
         assert_eq!(err.kind, ErrorKind::InvalidInput);
         assert!(err.message.contains("exceeds maximum allowed size"));
+    }
+
+    #[test]
+    fn drive_ops_reject_oversized_passwords_before_device_access() {
+        // Nonexistent node: without the length check these calls would reach the helper or
+        // device layer and fail with a device error instead of InvalidInput.
+        let sg = "/dev/sg4294967295";
+        let over = || Zeroizing::new("a".repeat(MAX_PASSWORD_BYTES + 1));
+        let ok = || Zeroizing::new("pw".to_string());
+
+        let errors = [
+            unlock_drive(sg, over()).unwrap_err(),
+            set_drive_password(sg, over(), None).unwrap_err(),
+            change_drive_password(sg, over(), ok(), HintUpdate::Keep).unwrap_err(),
+            change_drive_password(sg, ok(), over(), HintUpdate::Keep).unwrap_err(),
+            disable_drive_password(sg, over()).unwrap_err(),
+        ];
+        for err in errors {
+            assert_eq!(err.kind, ErrorKind::InvalidInput, "{err:?}");
+            assert!(
+                err.message.contains(&MAX_PASSWORD_BYTES.to_string()),
+                "{err:?}"
+            );
+        }
     }
 
     #[test]
