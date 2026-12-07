@@ -2429,7 +2429,7 @@ impl eframe::App for WdUnlockerApp {
                 ui.painter()
                     .rect_filled(window_rect, outer_radius, palette.bg);
 
-                // === 1. Integrated WD Brand Header Bar (56px tall, draggable) ===
+                // === 1. Header Bar: app logo and name (56px tall, draggable) ===
                 let header_rect = Rect::from_min_size(
                     window_rect.min,
                     Vec2::new(window_rect.width(), 56.0),

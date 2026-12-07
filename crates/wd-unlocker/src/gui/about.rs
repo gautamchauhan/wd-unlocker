@@ -349,4 +349,57 @@ mod tests {
         );
         assert!(!show_about);
     }
+
+    /// Runs the whole app (in preview mode, so no hardware, D-Bus or single-instance lock)
+    /// for one frame per call.
+    struct AppHarness {
+        ctx: egui::Context,
+        app: crate::gui::WdUnlockerApp,
+    }
+
+    impl AppHarness {
+        fn new(preview: crate::gui::PreviewMode) -> Self {
+            let ctx = egui::Context::default();
+            let opts = crate::gui::GuiOptions {
+                screenshot_path: None,
+                preview: Some(preview),
+                theme: Some(crate::gui::ThemeOverride::Dark),
+            };
+            let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+            let app = crate::gui::WdUnlockerApp::new(&cc, opts, None);
+            Self { ctx, app }
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(520.0, 580.0))),
+                events,
+                ..Default::default()
+            };
+            let mut frame = eframe::Frame::_new_kittest();
+            let _ = self.ctx.run(raw, |ctx| {
+                eframe::App::update(&mut self.app, ctx, &mut frame)
+            });
+        }
+    }
+
+    #[test]
+    fn escape_over_a_password_panel_closes_only_the_about_dialog() {
+        let mut harness = AppHarness::new(crate::gui::PreviewMode::SetPassword);
+        harness.app.show_about = true;
+        harness.frame(vec![]);
+        harness.frame(vec![]);
+
+        harness.frame(vec![escape_event()]);
+        harness.frame(vec![]);
+
+        let app = &harness.app;
+        assert!(!app.show_about, "About is closed");
+        assert!(
+            app.active_panel == crate::gui::ActivePanel::SetPassword,
+            "the Set Password panel is still open"
+        );
+        assert_eq!(&*app.new_password, "preview-pass", "typed password is kept");
+        assert_eq!(&*app.confirm_password, "preview-pass");
+    }
 }
