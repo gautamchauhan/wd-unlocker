@@ -147,6 +147,38 @@ pub fn detect_wd_drives_in(sys_root: &Path) -> Vec<DetectedDrive> {
     drives
 }
 
+/// Identity of the currently attached WD drives, for detecting hotplug changes cheaply
+/// without probing them: per drive, its block name, the kernel's `diskseq` (unique per
+/// attach, so a quick unplug/replug under the same `sdX` name is still noticed), whether its
+/// `/dev/sg*` node exists yet, and whether partitions are visible.
+pub type DriveFingerprint = Vec<(String, Option<String>, Option<String>, bool)>;
+
+pub fn wd_drive_fingerprint() -> DriveFingerprint {
+    wd_drive_fingerprint_in(Path::new("/sys"))
+}
+
+pub fn wd_drive_fingerprint_in(sys_root: &Path) -> DriveFingerprint {
+    let mut fingerprint: DriveFingerprint = detect_wd_drives_in(sys_root)
+        .into_iter()
+        .map(|drive| {
+            let diskseq = read_trimmed(
+                &sys_root
+                    .join("block")
+                    .join(&drive.block_name)
+                    .join("diskseq"),
+            );
+            (
+                drive.block_name,
+                diskseq,
+                drive.sg_device,
+                drive.has_partitions,
+            )
+        })
+        .collect();
+    fingerprint.sort();
+    fingerprint
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -277,5 +309,67 @@ mod tests {
         assert!(drives[2].has_partitions);
 
         let _ = fs::remove_dir_all(&sys);
+    }
+
+    #[test]
+    fn wd_drive_fingerprint_tracks_attach_identity_sg_node_and_partitions() {
+        let sys = make_temp_sysfs("fingerprint");
+        let wd = |name: &'static str,
+                  sg: Option<&'static str>,
+                  partitions: &'static [&'static str]| MockBlock {
+            name,
+            vendor: "WD",
+            model: "My Passport 25E2",
+            scsi_type: "0",
+            size: 3_906_963_456,
+            sg,
+            partitions,
+        };
+        assert!(wd_drive_fingerprint_in(&sys).is_empty());
+
+        // A non-WD disk never appears in the fingerprint.
+        create_mock_block(
+            &sys,
+            MockBlock {
+                name: "sda",
+                vendor: "ATA",
+                model: "Some SSD",
+                scsi_type: "0",
+                size: 1000,
+                sg: Some("sg0"),
+                partitions: &["sda1"],
+            },
+        );
+        assert!(wd_drive_fingerprint_in(&sys).is_empty());
+
+        // WD drive appears before its sg node; the node showing up changes the fingerprint.
+        create_mock_block(&sys, wd("sdb", None, &[]));
+        fs::write(sys.join("block/sdb/diskseq"), "7\n").unwrap();
+        let attached = wd_drive_fingerprint_in(&sys);
+        assert_eq!(
+            attached,
+            vec![("sdb".to_string(), Some("7".to_string()), None, false)]
+        );
+        create_mock_block(&sys, wd("sdb", Some("sg1"), &[]));
+        let with_sg = wd_drive_fingerprint_in(&sys);
+        assert_ne!(with_sg, attached);
+        assert_eq!(with_sg[0].2.as_deref(), Some("/dev/sg1"));
+
+        // Unlocking exposes partitions.
+        create_mock_block(&sys, wd("sdb", Some("sg1"), &["sdb1"]));
+        let unlocked = wd_drive_fingerprint_in(&sys);
+        assert_ne!(unlocked, with_sg);
+
+        // Unplug and replug under the same name: only diskseq differs.
+        fs::write(sys.join("block/sdb/diskseq"), "8\n").unwrap();
+        let replugged = wd_drive_fingerprint_in(&sys);
+        assert_ne!(replugged, unlocked);
+        assert_eq!(replugged[0].0, "sdb");
+
+        // Removal empties it again.
+        fs::remove_dir_all(sys.join("block/sdb")).unwrap();
+        assert!(wd_drive_fingerprint_in(&sys).is_empty());
+
+        fs::remove_dir_all(&sys).unwrap();
     }
 }

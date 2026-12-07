@@ -23,6 +23,7 @@ use wd_core::protocol::{
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::secret_input::SecretInput;
+use crate::hotplug;
 use crate::single_instance::{self, InstanceAcquire, SingleInstanceGuard};
 use crate::theme;
 use crate::udisks::{self, VolumeInfo};
@@ -306,6 +307,10 @@ impl WdPalette {
 enum WorkerMsg {
     Activate,
     SystemThemeChanged(bool),
+    /// The set of attached WD drives changed; carries the block devices now present.
+    DrivesChanged {
+        present: Vec<String>,
+    },
     Refreshed {
         gen: u64,
         drives: Vec<DriveEntry>,
@@ -367,6 +372,8 @@ struct WdUnlockerApp {
     screenshot_target: Option<PathBuf>,
     screenshot_requested: bool,
     settled_frames: u32,
+    /// Latest hotplug change not yet acted on (see `hotplug::refresh_due`).
+    hotplug_pending: Option<Vec<String>>,
 }
 
 impl Drop for WdUnlockerApp {
@@ -610,6 +617,17 @@ impl WdUnlockerApp {
                 ctx_theme.request_repaint();
             });
         }
+        if opts.screenshot_path.is_none() && opts.preview.is_none() {
+            let tx_hotplug = tx.clone();
+            let ctx_hotplug = cc.egui_ctx.clone();
+            hotplug::spawn_watcher(move |present| {
+                let sent = tx_hotplug
+                    .send(WorkerMsg::DrivesChanged { present })
+                    .is_ok();
+                ctx_hotplug.request_repaint();
+                sent
+            });
+        }
 
         let mut initial_password = SecretInput::new();
         if matches!(
@@ -684,6 +702,7 @@ impl WdUnlockerApp {
             screenshot_target: opts.screenshot_path,
             screenshot_requested: false,
             settled_frames: 0,
+            hotplug_pending: None,
         };
 
         if let Some(mode) = opts.preview {
@@ -732,6 +751,23 @@ impl WdUnlockerApp {
     fn close_panel(&mut self, ctx: &egui::Context) {
         self.clear_panel_secrets(ctx);
         self.active_panel = ActivePanel::Main;
+    }
+
+    /// Refresh the drive list after a hotplug change once nothing would be disturbed by it.
+    fn apply_pending_hotplug(&mut self, ctx: &egui::Context) {
+        let Some(present) = self.hotplug_pending.as_deref() else {
+            return;
+        };
+        let due = hotplug::refresh_due(
+            self.busy,
+            self.active_panel != ActivePanel::Main,
+            self.selected_drive().map(|d| d.drive.block_device.as_str()),
+            present,
+        );
+        if due {
+            self.hotplug_pending = None;
+            self.start_refresh(ctx, false);
+        }
     }
 
     fn start_refresh(&mut self, ctx: &egui::Context, clear_banner: bool) {
@@ -1110,6 +1146,9 @@ impl WdUnlockerApp {
                     if !self.busy && self.active_panel == ActivePanel::Main {
                         self.start_refresh(ctx, false);
                     }
+                }
+                WorkerMsg::DrivesChanged { present } => {
+                    self.hotplug_pending = Some(present);
                 }
                 WorkerMsg::SystemThemeChanged(dark) => {
                     self.system_dark_mode = dark;
@@ -2364,6 +2403,7 @@ impl eframe::App for WdUnlockerApp {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.process_messages(ctx);
+        self.apply_pending_hotplug(ctx);
 
         let dark_mode = match self.theme_override {
             Some(ThemeOverride::Dark) => true,
@@ -2884,7 +2924,7 @@ impl eframe::App for WdUnlockerApp {
                                     );
                                     ui.label(
                                         RichText::new(
-                                            "Connect a Western Digital My Passport or My Book via USB to get started.",
+                                            "Waiting for a drive. It appears here automatically as soon as it is connected.",
                                         )
                                         .font(regular_font(12.5))
                                         .color(palette.text_secondary),
