@@ -459,6 +459,12 @@ pub enum HelperResponse {
 }
 
 pub fn find_helper_binary() -> Option<PathBuf> {
+    // wd-core's own unit tests must never run a helper found on the machine: an installed
+    // helper could answer in place of the code under test (masking regressions) or touch
+    // real drives. With no helper, requests that reach `call_helper` fail with HelperNotFound.
+    if cfg!(test) {
+        return None;
+    }
     if let Ok(custom) = std::env::var("WD_UNLOCKER_HELPER") {
         let trimmed = custom.trim();
         if !trimmed.is_empty() {
@@ -1263,10 +1269,9 @@ mod tests {
 
     #[test]
     fn drive_ops_reject_oversized_passwords_before_device_access() {
-        // Nonexistent node: without the upfront length check these calls fall through to the
-        // helper or device layer (HelperNotFound on CI, where no helper is installed, or a
-        // device error) instead of InvalidInput. A locally installed helper that already
-        // includes this fix would also answer InvalidInput, so CI is the authoritative run.
+        // Nonexistent node, and `find_helper_binary` finds no helper under `cfg(test)`: without
+        // the upfront length check these calls fall through to HelperNotFound (or, as root, to a
+        // device error) instead of InvalidInput, whatever helper is installed on the machine.
         let sg = "/dev/sg4294967295";
         let over = || Zeroizing::new("a".repeat(MAX_PASSWORD_BYTES + 1));
         let ok = || Zeroizing::new("pw".to_string());
