@@ -1022,6 +1022,40 @@ mod tests {
     }
 
     #[test]
+    fn helper_request_null_field_errors_name_the_field() {
+        let pw = hex("pw");
+        for (json, expected) in [
+            (
+                format!(
+                    r#"{{"op":"unlock","sg_device":"/dev/sg0","password_hex":"{pw}","current_password_hex":null}}"#
+                ),
+                "field `current_password_hex` is not valid for this op",
+            ),
+            (
+                r#"{"op":"probe","sg_device":"/dev/sg0","new_password_hex":null}"#.to_string(),
+                "field `new_password_hex` is not valid for this op",
+            ),
+            (
+                r#"{"op":"unlock","sg_device":"/dev/sg0","password_hex":null}"#.to_string(),
+                "missing or null field `password_hex`",
+            ),
+        ] {
+            let err = serde_json::from_str::<HelperRequest>(&json)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(expected), "{json}: {err}");
+        }
+
+        // `hint` is optional for set_password: omitted entirely is the same as null.
+        let set_json =
+            format!(r#"{{"op":"set_password","sg_device":"/dev/sg0","new_password_hex":"{pw}"}}"#);
+        assert!(matches!(
+            serde_json::from_str::<HelperRequest>(&set_json).unwrap(),
+            HelperRequest::SetPassword { hint: None, .. }
+        ));
+    }
+
+    #[test]
     fn helper_response_json_round_trip() {
         let err_resp = HelperResponse::Error(HelperError {
             kind: ErrorKind::InvalidDevice,
