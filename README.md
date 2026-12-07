@@ -54,7 +54,7 @@ chmod +x install.sh
 `./install.sh` automatically builds from source when `Cargo.toml` is present and installs the bundled prebuilt binaries in release tarballs (you can also pass `--prebuilt` or `--from-source` explicitly).
 
 What `./install.sh` does:
-1. Uses bundled prebuilt binaries (release tarball) or builds `wd-unlocker` and `wd-unlocker-helper` via `cargo build --release --workspace` (source checkout)
+1. Uses bundled prebuilt binaries (release tarball) or builds `wd-unlocker` and `wd-unlocker-helper` via `cargo build --release --workspace` (source checkout, honoring `CARGO_TARGET_DIR` and `.cargo/config.toml` `build.target-dir`)
 2. Installs `/usr/local/bin/wd-unlocker` (fully unprivileged GUI + CLI)
 3. Installs `/usr/local/libexec/wd-unlocker-helper` and grants it **`cap_sys_rawio+ep`** only (not setuid root)
 4. Installs `/etc/udev/rules.d/70-wd-unlocker.rules` granting your active desktop user `uaccess` ACL access to WD USB `/dev/sg*` nodes and reloads udev
