@@ -402,6 +402,13 @@ fn cmd_unlock(args: &[String]) -> ExitCode {
     }
 }
 
+fn change_password_usage() -> String {
+    format!(
+        "Usage: wd-unlocker change-password [-d|--device <PATH>] [--hint <TEXT> | --clear-hint] [--passwords-stdin]\n       When --passwords-stdin is used, pass current password on line 1 and new password on line 2.\n\nWarning: {}",
+        crate::PASSWORD_LOSS_WARNING
+    )
+}
+
 fn set_password_usage() -> String {
     format!(
         "Usage: wd-unlocker set-password [-d|--device <PATH>] [--hint <TEXT>] [--password-stdin]\n\nWarning: {}",
@@ -610,12 +617,7 @@ fn cmd_change_password(args: &[String]) -> ExitCode {
             "--clear-hint" => clear_hint = true,
             "--passwords-stdin" => passwords_stdin = true,
             "-h" | "--help" => {
-                println!(
-                    "Usage: wd-unlocker change-password [-d|--device <PATH>] [--hint <TEXT> | --clear-hint] [--passwords-stdin]"
-                );
-                println!(
-                    "       When --passwords-stdin is used, pass current password on line 1 and new password on line 2."
-                );
+                println!("{}", change_password_usage());
                 return ExitCode::SUCCESS;
             }
             other => {
@@ -708,6 +710,7 @@ fn cmd_change_password(args: &[String]) -> ExitCode {
         }
     }
 
+    eprintln!("Warning: {}", crate::PASSWORD_LOSS_WARNING);
     let (current_password, new_password) = if passwords_stdin {
         let mut stdin = UnbufferedStdin::open();
         match read_two_passwords_from_reader(&mut stdin) {
@@ -1311,6 +1314,16 @@ fn print_helper_error(err: &HelperError) {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn change_password_usage_warns_that_a_forgotten_password_loses_data() {
+        let usage = change_password_usage();
+        assert!(
+            usage.starts_with("Usage: wd-unlocker change-password"),
+            "{usage}"
+        );
+        assert!(usage.contains(crate::PASSWORD_LOSS_WARNING), "{usage}");
+    }
 
     #[test]
     fn set_password_usage_warns_that_a_forgotten_password_loses_data() {
