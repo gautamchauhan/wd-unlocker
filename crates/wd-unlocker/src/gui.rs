@@ -4460,6 +4460,8 @@ mod tests {
                 ("chip_bg", p.chip_bg),
                 ("recessed_bg", p.recessed_bg),
                 ("input_bg", p.input_bg),
+                // Disabled secondary buttons draw text_muted on this surface.
+                ("secondary_bg", p.secondary_bg),
             ];
             for (text_name, text) in [
                 ("text_primary", p.text_primary),
