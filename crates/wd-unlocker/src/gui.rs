@@ -258,13 +258,13 @@ impl WdPalette {
                 text_muted: Color32::from_rgb(126, 142, 167),
                 divider: Color32::from_rgb(30, 42, 60),
                 success: Color32::from_rgb(48, 212, 124),
-                success_bg: Color32::from_rgba_unmultiplied(48, 212, 124, 24),
+                success_bg: Color32::from_rgba_unmultiplied(48, 212, 124, 12),
                 warn: Color32::from_rgb(245, 176, 65),
-                warn_bg: Color32::from_rgba_unmultiplied(245, 176, 65, 26),
-                error: Color32::from_rgb(242, 102, 92),
-                error_bg: Color32::from_rgba_unmultiplied(242, 102, 92, 26),
-                info: Color32::from_rgb(80, 166, 255),
-                info_bg: Color32::from_rgba_unmultiplied(80, 166, 255, 24),
+                warn_bg: Color32::from_rgba_unmultiplied(245, 176, 65, 12),
+                error: Color32::from_rgb(250, 130, 120),
+                error_bg: Color32::from_rgba_unmultiplied(242, 102, 92, 12),
+                info: Color32::from_rgb(112, 182, 255),
+                info_bg: Color32::from_rgba_unmultiplied(80, 166, 255, 12),
             }
         } else {
             Self {
@@ -4579,13 +4579,21 @@ mod tests {
         (hi + 0.05) / (lo + 0.05)
     }
 
-    /// Composite a (possibly translucent) color over an opaque base, as the painter does.
+    /// Composite a translucent color over an opaque base the way egui renders it: `Color32`
+    /// stores channels premultiplied (in linear space, by `from_rgba_unmultiplied`), and the
+    /// glow renderer blends them in gamma space, giving `stored + base * (1 - alpha)`.
     fn composite_over(top: Color32, base: Color32) -> Color32 {
-        let [r, g, b, a] = top.to_srgba_unmultiplied();
-        let alpha = f32::from(a) / 255.0;
-        let mix =
-            |t: u8, u: u8| (f32::from(t) * alpha + f32::from(u) * (1.0 - alpha)).round() as u8;
-        Color32::from_rgb(mix(r, base.r()), mix(g, base.g()), mix(b, base.b()))
+        let alpha = f32::from(top.a()) / 255.0;
+        let mix = |t: u8, u: u8| {
+            (f32::from(t) + f32::from(u) * (1.0 - alpha))
+                .round()
+                .min(255.0) as u8
+        };
+        Color32::from_rgb(
+            mix(top.r(), base.r()),
+            mix(top.g(), base.g()),
+            mix(top.b(), base.b()),
+        )
     }
 
     #[test]
