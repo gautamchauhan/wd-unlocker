@@ -111,17 +111,37 @@ validate_binary() {
     fi
 }
 
-resolve_cargo_target_dir() {
-    # Ask Cargo where it places build artifacts so CARGO_TARGET_DIR,
-    # CARGO_BUILD_TARGET_DIR, and `build.target-dir` in .cargo/config.toml are honored.
-    local metadata target_dir
-    metadata="$(cd "$SCRIPT_DIR" && cargo metadata --no-deps --format-version 1)" || return 1
+cargo_built_executable() {
+    # Print the executable path that Cargo's JSON build messages ("$1") report for the
+    # workspace binary target named "$2". Cargo emits a compiler-artifact message for
+    # fresh and rebuilt artifacts alike, so this is exactly the binary the build just
+    # produced, wherever CARGO_TARGET_DIR, `build.target-dir`, or a configured target
+    # triple (CARGO_BUILD_TARGET, `build.target`) placed it.
+    local messages="$1" name="$2" artifact path
+    # Libraries and build scripts report "executable":null, so this keeps only the
+    # compiler-artifact message(s) for the named binary target.
+    artifact="$(printf '%s\n' "$messages" | sed \
+        -e '/"reason":"compiler-artifact"/!d' \
+        -e '/"name":"'"$name"'"[,}]/!d' \
+        -e '/"executable":"/!d')"
+    if [ -z "$artifact" ]; then
+        echo "Error: 'cargo build' did not report a built '$name' executable." >&2
+        return 1
+    fi
+    if [[ "$artifact" == *$'\n'* ]]; then
+        echo "Error: 'cargo build' reported more than one '$name' executable (are multiple" >&2
+        echo "build target triples configured?); refusing to guess which one to install." >&2
+        return 1
+    fi
     # Paths containing '"' or '\' are JSON-escaped by cargo; reject them rather than mis-parse.
-    target_dir="$(printf '%s\n' "$metadata" \
-        | sed -n 's/.*"target_directory":"\([^"\\]*\)".*/\1/p' | head -n 1)"
-    case "$target_dir" in
-        /*) printf '%s\n' "$target_dir" ;;
-        *) return 1 ;;
+    path="$(printf '%s\n' "$artifact" | sed -n 's/.*"executable":"\([^"\\]*\)".*/\1/p')"
+    case "$path" in
+        /*) printf '%s\n' "$path" ;;
+        *)
+            echo "Error: Could not parse the built '$name' executable path from 'cargo build'" >&2
+            echo "output (paths must be absolute and must not contain double quotes or backslashes)." >&2
+            return 1
+            ;;
     esac
 }
 
@@ -144,12 +164,6 @@ if [ "$INSTALL_MODE" = "source" ]; then
         echo "  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh" >&2
         exit 1
     fi
-    if ! CARGO_TARGET_ROOT="$(resolve_cargo_target_dir)"; then
-        echo "Error: Could not determine the Cargo target directory via 'cargo metadata'." >&2
-        exit 1
-    fi
-    BIN_MAIN="$CARGO_TARGET_ROOT/release/wd-unlocker"
-    BIN_HELPER="$CARGO_TARGET_ROOT/release/wd-unlocker-helper"
 else
     BIN_MAIN="$SCRIPT_DIR/wd-unlocker"
     BIN_HELPER="$SCRIPT_DIR/wd-unlocker-helper"
@@ -171,7 +185,16 @@ find_setcap() {
 
 if [ "$INSTALL_MODE" = "source" ]; then
     echo "[1/4] Building wd-unlocker and wd-unlocker-helper (release)..."
-    (cd "$SCRIPT_DIR" && cargo build --release --workspace)
+    # JSON build messages go to stdout; progress and rendered diagnostics stay on stderr.
+    if ! BUILD_MESSAGES="$(cd "$SCRIPT_DIR" \
+        && cargo build --release --workspace --message-format=json-render-diagnostics)"; then
+        echo "Error: 'cargo build' failed; see the errors above." >&2
+        exit 1
+    fi
+    if ! BIN_MAIN="$(cargo_built_executable "$BUILD_MESSAGES" wd-unlocker)" \
+        || ! BIN_HELPER="$(cargo_built_executable "$BUILD_MESSAGES" wd-unlocker-helper)"; then
+        exit 1
+    fi
     validate_binary "$BIN_MAIN" "Built"
     validate_binary "$BIN_HELPER" "Built"
 else
