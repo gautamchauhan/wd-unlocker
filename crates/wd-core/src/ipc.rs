@@ -18,8 +18,9 @@ use crate::sg::SgDevice;
 
 pub use crate::protocol::MAX_PASSWORD_BYTES;
 /// Maximum JSON request size accepted on `wd-unlocker-helper` stdin (64 KiB).
-/// Sized to accommodate two `MAX_PASSWORD_BYTES` passwords plus a maximum-length
-/// hint even under worst-case 6x JSON `\u00XX` escaping and envelope framing.
+/// Secrets are hex-encoded on the wire (two bytes per password byte), so two
+/// `MAX_PASSWORD_BYTES` passwords take 16 KiB; a maximum-length hint takes at most
+/// six times its length under worst-case JSON escaping. The limit leaves ample headroom.
 pub const MAX_HELPER_STDIN_BYTES: usize = 64 * 1024;
 
 const HELPER_TIMEOUT: Duration = Duration::from_secs(25);
@@ -163,19 +164,24 @@ mod wire {
     }
 
     /// Every field any request may carry, deserialized as a plain struct so each field is
-    /// read straight from the JSON input in whatever order it appears.
+    /// read straight from the JSON input in whatever order it appears. For optional fields
+    /// the outer `Option` records presence, so a field sent as `null` on an op that does not
+    /// use it is rejected rather than treated as absent.
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct WireRequest {
         op: WireOp,
         sg_device: String,
-        password_hex: Option<HexSecret>,
-        current_password_hex: Option<HexSecret>,
-        new_password_hex: Option<HexSecret>,
-        /// Outer `Option` records presence, so a `"hint": null` on the wrong op is rejected.
+        #[serde(default, deserialize_with = "present")]
+        password_hex: Option<Option<HexSecret>>,
+        #[serde(default, deserialize_with = "present")]
+        current_password_hex: Option<Option<HexSecret>>,
+        #[serde(default, deserialize_with = "present")]
+        new_password_hex: Option<Option<HexSecret>>,
         #[serde(default, deserialize_with = "present")]
         hint: Option<Option<String>>,
-        hint_update: Option<HintUpdate>,
+        #[serde(default, deserialize_with = "present")]
+        hint_update: Option<Option<HintUpdate>>,
     }
 
     fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
@@ -186,8 +192,11 @@ mod wire {
         T::deserialize(deserializer).map(Some)
     }
 
-    fn required<T>(value: Option<T>, name: &str) -> Result<T, String> {
-        value.ok_or_else(|| format!("missing field `{name}`"))
+    /// A required field must be present and not `null`.
+    fn required<T>(value: Option<Option<T>>, name: &str) -> Result<T, String> {
+        value
+            .flatten()
+            .ok_or_else(|| format!("missing or null field `{name}`"))
     }
 
     impl WireRequest {
@@ -976,6 +985,32 @@ mod tests {
                 "legacy plaintext password field",
             ),
             (
+                r#"{"op":"probe","sg_device":"/dev/sg0","password_hex":null}"#.to_string(),
+                "null password_hex on probe",
+            ),
+            (
+                format!(
+                    r#"{{"op":"unlock","sg_device":"/dev/sg0","password_hex":"{pw}","hint_update":null}}"#
+                ),
+                "null hint_update on unlock",
+            ),
+            (
+                format!(
+                    r#"{{"op":"disable_password","sg_device":"/dev/sg0","current_password_hex":"{pw}","new_password_hex":null}}"#
+                ),
+                "null new_password_hex on disable_password",
+            ),
+            (
+                r#"{"op":"unlock","sg_device":"/dev/sg0","password_hex":null}"#.to_string(),
+                "null required password_hex",
+            ),
+            (
+                format!(
+                    r#"{{"op":"change_password","sg_device":"/dev/sg0","current_password_hex":"{pw}","new_password_hex":"{pw}","hint_update":null}}"#
+                ),
+                "null required hint_update",
+            ),
+            (
                 format!(r#"{{"op":"unlock","sg_device":"/dev/sg0","password":"{pw}"}}"#),
                 "hex under the legacy field name",
             ),
@@ -984,6 +1019,40 @@ mod tests {
                 panic!("{why}: accepted as {req:?}");
             }
         }
+    }
+
+    #[test]
+    fn helper_request_null_field_errors_name_the_field() {
+        let pw = hex("pw");
+        for (json, expected) in [
+            (
+                format!(
+                    r#"{{"op":"unlock","sg_device":"/dev/sg0","password_hex":"{pw}","current_password_hex":null}}"#
+                ),
+                "field `current_password_hex` is not valid for this op",
+            ),
+            (
+                r#"{"op":"probe","sg_device":"/dev/sg0","new_password_hex":null}"#.to_string(),
+                "field `new_password_hex` is not valid for this op",
+            ),
+            (
+                r#"{"op":"unlock","sg_device":"/dev/sg0","password_hex":null}"#.to_string(),
+                "missing or null field `password_hex`",
+            ),
+        ] {
+            let err = serde_json::from_str::<HelperRequest>(&json)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(expected), "{json}: {err}");
+        }
+
+        // `hint` is optional for set_password: omitted entirely is the same as null.
+        let set_json =
+            format!(r#"{{"op":"set_password","sg_device":"/dev/sg0","new_password_hex":"{pw}"}}"#);
+        assert!(matches!(
+            serde_json::from_str::<HelperRequest>(&set_json).unwrap(),
+            HelperRequest::SetPassword { hint: None, .. }
+        ));
     }
 
     #[test]
@@ -1122,7 +1191,8 @@ mod tests {
     fn worst_case_escaped_requests_fit_within_helper_stdin_limit() {
         use crate::protocol::MAX_HINT_UTF16_UNITS;
 
-        // Control byte 0x01 expands 6x ("\u0001") in JSON — worst possible serde_json expansion.
+        // Passwords are hex-encoded (2x) whatever their content; a control-byte hint is the
+        // worst case for JSON escaping (6x per character).
         let worst_pw = "\x01".repeat(MAX_PASSWORD_BYTES);
         let worst_hint = "\x01".repeat(MAX_HINT_UTF16_UNITS);
         let sg = "/dev/sg4294967295".to_string();
