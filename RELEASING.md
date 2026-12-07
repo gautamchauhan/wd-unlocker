@@ -85,8 +85,9 @@ tar -C "$SMOKE_DIR" -xzf dist/wd-unlocker-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz
   for size in 16x16 24x24 32x32 48x48 64x64 128x128 256x256 512x512; do
     test -f "assets/icons/hicolor/$size/apps/wd-unlocker.png" || { echo "missing icon: $size"; exit 1; }
   done
-  test "$(head -c 4 wd-unlocker | od -An -tx1 | tr -d ' \n')" = "7f454c46"
-  test "$(head -c 4 wd-unlocker-helper | od -An -tx1 | tr -d ' \n')" = "7f454c46"
+  for f in wd-unlocker wd-unlocker-helper; do
+    test "$(head -c 4 "$f" | od -An -tx1 | tr -d ' \n')" = "7f454c46" || { echo "not an ELF binary: $f"; exit 1; }
+  done
   ./install.sh --help >/dev/null
   ./wd-unlocker --help >/dev/null
   if ldd ./wd-unlocker-helper | grep -iE 'x11|wayland|gl|gtk|dbus|python'; then
