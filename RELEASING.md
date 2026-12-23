@@ -12,7 +12,7 @@ A release's attestation vouches for its tarball to every user who runs `gh attes
 
 These settings have limits:
 
-- **The approval gate lives in the tagged commit's workflow file.** A tag runs the `release.yml` of the commit it points at, so a commit from before the gate was added (anything before v0.3.0's release commit) would attest and publish without approval. Check the commit before tagging it (step 4).
+- **The approval gate lives in the tagged commit's workflow file.** A tag runs the `release.yml` of the commit it points at, so a commit from before the gate was added (anything before v0.3.0's release commit) would attest and publish without approval. Check the commit before tagging it (step 4). The signing certificate records the environment, so an attestation made without approval is caught after publishing (step 5).
 - **Approval is the only check on an admin.** Admins bypass the tag ruleset, so before approving, confirm that the run is for the commit you tagged (step 4).
 - **Anyone with write access can create a GitHub Release for an existing tag.** Such a release has no attestation, so `gh attestation verify` rejects it, but it would use up the tag name and make the real publish job fail. Keep write access limited to admins.
 
@@ -147,7 +147,7 @@ Approve within a day of the build job finishing: the publish job downloads the f
 
 ## 5. Verify the Published Release
 
-Download the published files into a fresh directory and verify them exactly as a user would, with both verification commands from `README.md` (through the GitHub API, and against the attached `.sigstore.json` bundle), and check that GitHub recorded the release as immutable (`gh release verify` fails for a release without GitHub's release attestation, which only immutable releases get). This needs GitHub CLI 2.102.0 or newer, logged in with `gh auth login`. Every step runs inside a `set -e` subshell, so any failure stops the block before `Published release verified` is printed:
+Download the published files into a fresh directory and verify them exactly as a user would, with both verification commands from `README.md` (through the GitHub API, and against the attached `.sigstore.json` bundle), and check that GitHub recorded the release as immutable (`gh release verify` fails for a release without GitHub's release attestation, which only immutable releases get). The last check reads the signing certificate's deployment environment (extension `1.3.6.1.4.1.57264.1.23`), which `gh attestation verify` doesn't check: it must be `release`, or the release was attested without going through the approval gate. This needs `jq`, `openssl`, and GitHub CLI 2.102.0 or newer, logged in with `gh auth login`. Every step runs inside a `set -e` subshell, so any failure stops the block before `Published release verified` is printed:
 
 ```bash
 VERSION=X.Y.Z
@@ -170,9 +170,15 @@ VERIFY_DIR="$(mktemp -d)"
     --signer-workflow gautamchauhan/wd-unlocker/.github/workflows/release.yml \
     --source-ref "refs/tags/v${VERSION}"
   sha256sum -c SHA256SUMS
+  jq -r .verificationMaterial.certificate.rawBytes "${PKG}.tar.gz.sigstore.json" | base64 -d > cert.der
+  openssl x509 -inform DER -in cert.der -noout -text > cert.txt
+  grep -A1 -F '1.3.6.1.4.1.57264.1.23:' cert.txt | grep -x ' *\.\.release' \
+    || { echo "The certificate does not name the release environment"; exit 1; }
   echo "Published release verified"
 )
+STATUS=$?
 rm -rf "$VERIFY_DIR"
+(exit "$STATUS")
 ```
 
 The release must list exactly the tarball, `SHA256SUMS`, and the `.sigstore.json` bundle, and its notes must match the `## [X.Y.Z]` section of `CHANGELOG.md`. Wrong notes or a wrong title can be fixed in place (`gh release edit vX.Y.Z --notes-file <file>`). If any other check fails, delete the release (`gh release delete vX.Y.Z`) and investigate. Because releases are immutable, the `vX.Y.Z` tag name can never be used again: publish the fix as a new patch version.
