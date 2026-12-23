@@ -122,10 +122,12 @@ release_notes="$(awk -v heading="## [${VERSION}]" '
 # names. rustc applies the last mapping that matches. The encoded form is split
 # only on \x1f, so paths may contain spaces, and it overrides any other
 # configured rustflags.
+cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+sysroot="$(rustc --print sysroot)"
 remap_flags=(
     "--remap-path-prefix=$HOME=/builder"
-    "--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
-    "--remap-path-prefix=$(rustc --print sysroot)=/rust"
+    "--remap-path-prefix=$cargo_home=/cargo"
+    "--remap-path-prefix=$sysroot=/rust"
     "--remap-path-prefix=$REPO_ROOT=/wd-unlocker"
 )
 CARGO_ENCODED_RUSTFLAGS="$(IFS=$'\x1f'; printf '%s' "${remap_flags[*]}")" \
@@ -212,8 +214,10 @@ printf '%s\n' "$release_notes" > "$DIST_DIR/release-notes.md"
         test "$(head -c 4 "$f" | od -An -tx1 | tr -d ' \n')" = "7f454c46" || { echo "not an ELF binary: $f"; exit 1; }
     done
     for f in wd-unlocker wd-unlocker-helper; do
-        if grep -aoE '/(home|Users)/[A-Za-z0-9._-]+/' "$f" || grep -aoF "$HOME/" "$f"; then
-            echo "$f embeds the home directory paths above"
+        if grep -aoE '/(home|Users)/[A-Za-z0-9._-]+/' "$f" \
+            || grep -aoF -e "$cargo_home/registry/" -e "$sysroot/lib/" \
+                -e "$REPO_ROOT/crates/" -e "$REPO_ROOT/target/" "$f"; then
+            echo "$f embeds the build machine's paths above"
             exit 1
         fi
     done
