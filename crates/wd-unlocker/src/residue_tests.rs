@@ -3,9 +3,10 @@
 //!
 //! This test binary installs a global allocator that zero-initializes every allocation and,
 //! while a residue test is running, scans every freed block for any 8-unit run of a test
-//! secret: as UTF-8 bytes, as UTF-16 code units, or as UTF-32 `char`s (little-endian, at
-//! offsets aligned to the unit size). `SecretInput` is zeroized before it is freed, so any
-//! match is a leaked (possibly partial) copy made by the widget or by egui on its behalf.
+//! secret: as UTF-8 bytes, as UTF-16 code units, as UTF-32 `char`s (little-endian, at
+//! offsets aligned to the unit size), or as the lowercase hex digits sent to the helper.
+//! Buffers that hold a password are zeroized before they are freed, so any match is a leaked
+//! (possibly partial) copy.
 //!
 //! Each typed character arrives as its own one-character `egui::Event::Text`, as it does from
 //! the windowing backend, so those event strings never match. A paste arrives as one string,
@@ -56,30 +57,22 @@ fn contains_run<I: Iterator<Item = u32> + Clone>(
     unit_bytes: usize,
     secret: I,
 ) -> bool {
-    let len = secret.clone().count();
     let units = block.len() / unit_bytes;
-    if len < WINDOW || units < WINDOW {
+    if units < WINDOW {
         return false;
     }
-    // Fast filters: 256-bit sets of the low bytes of the units a run can start with, and of
-    // the units that can follow those.
-    let mut firsts = [0u64; 4];
-    let mut seconds = [0u64; 4];
-    for (k, u) in secret.clone().enumerate().take(len - WINDOW + 2) {
-        let low = (u & 0xff) as usize;
-        if k <= len - WINDOW {
-            firsts[low / 64] |= 1 << (low % 64);
-        }
-        if k >= 1 {
-            seconds[low / 64] |= 1 << (low % 64);
-        }
+    let len = secret.clone().count();
+    if len < WINDOW {
+        return false;
     }
-    let in_set = |set: &[u64; 4], low: u8| set[usize::from(low) / 64] & (1 << (low % 64)) != 0;
-    (0..=units - WINDOW).any(|i| {
-        if !in_set(&firsts, block[i * unit_bytes]) || !in_set(&seconds, block[(i + 1) * unit_bytes])
-        {
-            return false;
-        }
+    // Fast filter: only compare where `WINDOW` units in a row have low bytes that occur in the
+    // secret. This and the plain loop matter because tests are built without optimizations
+    // and every block freed during a residue test is scanned.
+    let mut occurs = [false; 256];
+    for u in secret.clone() {
+        occurs[(u & 0xff) as usize] = true;
+    }
+    let run_starts_at = |i: usize| {
         let first = unit_at(block, i, unit_bytes);
         secret
             .clone()
@@ -94,12 +87,35 @@ fn contains_run<I: Iterator<Item = u32> + Clone>(
                         .enumerate()
                         .all(|(j, u)| unit_at(block, i + 1 + j, unit_bytes) == u)
             })
-    })
+    };
+    let mut in_a_row = 0;
+    let mut i = 0;
+    while i < units {
+        if occurs[block[i * unit_bytes] as usize] {
+            in_a_row += 1;
+            if in_a_row >= WINDOW && run_starts_at(i + 1 - WINDOW) {
+                return true;
+            }
+        } else {
+            in_a_row = 0;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// The digits of `secret` as `wd_core::ipc` encodes it in a helper request.
+fn hex_digits(secret: &str) -> impl Iterator<Item = u8> + Clone + '_ {
+    secret
+        .bytes()
+        .flat_map(|byte| [byte >> 4, byte & 0x0f])
+        .map(|digit| b"0123456789abcdef"[usize::from(digit)])
 }
 
 fn contains_secret_fragment(block: &[u8]) -> bool {
     SECRETS.iter().any(|secret| {
         contains_run(block, 1, secret.bytes().map(u32::from))
+            || contains_run(block, 1, hex_digits(secret).map(u32::from))
             || contains_run(block, 2, secret.encode_utf16().map(u32::from))
             || contains_run(block, 4, secret.chars().map(u32::from))
     })
@@ -168,9 +184,12 @@ pub(crate) fn arm_scanner() -> Armed {
     let mut units = Vec::with_capacity(WIDE_SECRET.len());
     units.extend(WIDE_SECRET.encode_utf16().skip(2));
     drop(std::hint::black_box(units));
+    let mut hex = Vec::with_capacity(9);
+    hex.extend(hex_digits(SECRET).skip(5).take(9));
+    drop(std::hint::black_box(hex));
     assert_eq!(
         leaks() - before,
-        5,
+        6,
         "residue scanner failed its positive controls"
     );
     Armed { _lock: lock }
