@@ -92,66 +92,114 @@ pub fn decide(
     }
 }
 
-/// How long to wait before each extra scan for a drive that was scanned before it was ready:
-/// udev may still have to grant access to its `/dev/sg*` node, and udisks to export its
+/// How long to wait before each retry, an extra scan for a drive that was scanned before it was
+/// ready: udev may still have to grant access to its `/dev/sg*` node, and udisks to export its
 /// volume. Neither changes the fingerprint, so the watcher does not report it.
 const RETRY_DELAYS: &[Duration] = &[Duration::from_secs(1), Duration::from_secs(3)];
 
-/// The delays of the extra scans still to make after a completed scan (`scanned`), of which
-/// `left` remained before it.
-///
-/// A drive that is not ready (its block name is in `unready`) gets a full set if it changed
-/// since the `previous` scan. If it did not, only the scans `left` are made, so a drive that
-/// never gets ready is not scanned forever. The first scan starts none: its drives may have
-/// been attached long ago.
-pub fn retries_after_scan(
-    previous: Option<&DriveFingerprint>,
-    scanned: &DriveFingerprint,
-    unready: &[&str],
-    left: &'static [Duration],
-) -> &'static [Duration] {
-    let Some(previous) = previous else {
-        return &[];
+/// How many retries may start for one change of the drives. More than there are delays, because
+/// a retry whose result is dropped (the user started something meanwhile) is made again.
+const MAX_RETRY_STARTS: usize = 2 * RETRY_DELAYS.len();
+
+/// The retries still to make.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Retries {
+    /// The delays before the retries that still have to deliver a result.
+    delays: &'static [Duration],
+    starts_left: usize,
+}
+
+impl Retries {
+    const ALL: Self = Self {
+        delays: RETRY_DELAYS,
+        starts_left: MAX_RETRY_STARTS,
     };
-    if unready.is_empty() {
-        return &[];
+
+    /// The retries still to make after a completed scan (`scanned`), itself one of them if
+    /// `was_retry`.
+    ///
+    /// A drive that is not ready (its block name is in `unready`) gets all of them if it
+    /// changed since the `previous` scan. If it did not, only the remaining ones are made, so a
+    /// drive that never gets ready is not scanned forever. The first scan starts none: its
+    /// drives may have been attached long ago.
+    pub fn after_scan(
+        self,
+        was_retry: bool,
+        previous: Option<&DriveFingerprint>,
+        scanned: &DriveFingerprint,
+        unready: &[&str],
+    ) -> Self {
+        let Some(previous) = previous else {
+            return Self::default();
+        };
+        if unready.is_empty() {
+            return Self::default();
+        }
+        let changed = scanned
+            .iter()
+            .any(|drive| unready.contains(&drive.0.as_str()) && !previous.contains(drive));
+        if changed {
+            Self::ALL
+        } else if was_retry {
+            Self {
+                delays: self.delays.get(1..).unwrap_or_default(),
+                ..self
+            }
+        } else {
+            self
+        }
     }
-    let changed = scanned
-        .iter()
-        .any(|drive| unready.contains(&drive.0.as_str()) && !previous.contains(drive));
-    if changed {
-        RETRY_DELAYS
-    } else {
-        left
+
+    /// These retries once one more has started. It is only done when its result arrives, which
+    /// [`Self::after_scan`] takes into account.
+    pub fn after_start(self) -> Self {
+        Self {
+            starts_left: self.starts_left.saturating_sub(1),
+            ..self
+        }
+    }
+
+    /// How long to wait before the next retry, if there is one.
+    pub fn next_delay(self) -> Option<Duration> {
+        if self.starts_left == 0 {
+            return None;
+        }
+        self.delays.first().copied()
     }
 }
 
-/// What to do about the next extra scan.
+/// What to do about the next retry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RetryAction {
-    /// Nothing for now.
+    /// There is none.
     Idle,
-    /// Decide again after this long.
-    WakeAfter(Duration),
-    /// Scan now.
+    /// Not now. Its delay starts over once nothing is in the way.
+    Postpone,
+    /// Make it at this time.
+    WaitUntil(Instant),
+    /// Make it now.
     Scan,
 }
 
-/// Decide whether to make the extra scan that is `due`. Like a hotplug rescan (see [`decide`])
-/// it never interrupts a running operation or a form in use, but stays due until they end.
+/// Decide what to do about the next retry, to be made after `delay` or, if that has started
+/// already, at `due`. Like a hotplug rescan (see [`decide`]) it never interrupts a running
+/// operation or a form in use.
 pub fn decide_retry(
+    delay: Option<Duration>,
     due: Option<Instant>,
     now: Instant,
     busy: bool,
     form_in_use: bool,
 ) -> RetryAction {
-    let Some(due) = due else {
+    let Some(delay) = delay else {
         return RetryAction::Idle;
     };
     if busy || form_in_use {
-        RetryAction::Idle
-    } else if now < due {
-        RetryAction::WakeAfter(due - now)
+        return RetryAction::Postpone;
+    }
+    let due = due.unwrap_or(now + delay);
+    if now < due {
+        RetryAction::WaitUntil(due)
     } else {
         RetryAction::Scan
     }
@@ -278,7 +326,7 @@ mod tests {
     }
 
     #[test]
-    fn a_changed_drive_that_is_not_ready_gets_a_few_retries() {
+    fn a_changed_drive_that_is_not_ready_gets_all_retries() {
         let attached = vec![entry("sdb", "7", None, false)];
         let with_sg = vec![entry("sdb", "7", Some("/dev/sg1"), false)];
         let with_partitions = vec![entry("sdb", "7", Some("/dev/sg1"), true)];
@@ -289,63 +337,104 @@ mod tests {
             (&attached, &with_sg),
             (&with_sg, &with_partitions),
         ] {
-            assert_eq!(
-                retries_after_scan(Some(previous), scanned, &["sdb"], &[]),
-                RETRY_DELAYS
-            );
+            for was_retry in [false, true] {
+                assert_eq!(
+                    Retries::default().after_scan(was_retry, Some(previous), scanned, &["sdb"]),
+                    Retries::ALL
+                );
+            }
         }
-        assert!((1..=2).contains(&RETRY_DELAYS.len()));
+        assert_eq!(Retries::ALL.next_delay(), Some(RETRY_DELAYS[0]));
     }
 
     #[test]
     fn retries_run_out_if_the_drive_never_gets_ready() {
         let fp = vec![entry("sdb", "7", Some("/dev/sg1"), true)];
-        let mut left = RETRY_DELAYS;
-        for _ in RETRY_DELAYS {
-            // One retry ran, and found nothing new.
-            left = retries_after_scan(Some(&fp), &fp, &["sdb"], &left[1..]);
+        let mut retries = Retries::ALL;
+        for delay in RETRY_DELAYS {
+            assert_eq!(retries.next_delay(), Some(*delay));
+            // A scan that is not a retry, such as one by the user, uses none up.
+            retries = retries.after_scan(false, Some(&fp), &fp, &["sdb"]);
+            assert_eq!(retries.next_delay(), Some(*delay));
+            retries = retries
+                .after_start()
+                .after_scan(true, Some(&fp), &fp, &["sdb"]);
         }
-        assert!(left.is_empty());
-        assert!(retries_after_scan(Some(&fp), &fp, &["sdb"], left).is_empty());
+        assert_eq!(retries.next_delay(), None);
+        for was_retry in [false, true] {
+            let later = retries.after_scan(was_retry, Some(&fp), &fp, &["sdb"]);
+            assert_eq!(later.next_delay(), None);
+        }
+    }
+
+    #[test]
+    fn a_dropped_retry_is_made_again_but_not_forever() {
+        let mut retries = Retries::ALL;
+        let mut starts = 0;
+        while retries.next_delay().is_some() {
+            // No scan result follows, so the same delay is up again.
+            assert_eq!(retries.next_delay(), Some(RETRY_DELAYS[0]));
+            retries = retries.after_start();
+            starts += 1;
+        }
+        assert_eq!(starts, MAX_RETRY_STARTS);
+        assert_eq!(retries.after_start().next_delay(), None);
     }
 
     #[test]
     fn retries_stop_once_every_drive_is_ready() {
         let before = vec![];
         let fp = vec![entry("sdb", "7", Some("/dev/sg1"), true)];
-        assert!(retries_after_scan(Some(&before), &fp, &[], RETRY_DELAYS).is_empty());
-        assert!(retries_after_scan(Some(&fp), &fp, &[], RETRY_DELAYS).is_empty());
+        for previous in [&before, &fp] {
+            let retries = Retries::ALL.after_scan(true, Some(previous), &fp, &[]);
+            assert_eq!(retries.next_delay(), None);
+        }
     }
 
     #[test]
     fn a_drive_that_did_not_just_change_starts_no_retries() {
+        let none = Retries::default();
         let old = vec![entry("sdb", "7", Some("/dev/sg1"), true)];
         let both = vec![old[0].clone(), entry("sdc", "9", Some("/dev/sg2"), true)];
         // The newly attached sdc is ready; sdb was already not ready before.
-        assert!(retries_after_scan(Some(&old), &both, &["sdb"], &[]).is_empty());
+        assert_eq!(none.after_scan(false, Some(&old), &both, &["sdb"]), none);
         // The first scan cannot tell when a drive was attached.
-        assert!(retries_after_scan(None, &old, &["sdb"], &[]).is_empty());
+        assert_eq!(none.after_scan(false, None, &old, &["sdb"]), none);
+        assert_eq!(none.next_delay(), None);
     }
 
     #[test]
-    fn a_due_retry_waits_for_operations_and_forms() {
+    fn a_retry_is_made_after_its_delay_unless_something_is_in_the_way() {
         let now = Instant::now();
-        let later = now + Duration::from_secs(1);
-        assert_eq!(decide_retry(None, now, false, false), RetryAction::Idle);
+        let second = Duration::from_secs(1);
+        let delay = Some(second);
+
         assert_eq!(
-            decide_retry(Some(later), now, false, false),
-            RetryAction::WakeAfter(Duration::from_secs(1))
+            decide_retry(None, Some(now), now, false, false),
+            RetryAction::Idle
         );
         assert_eq!(
-            decide_retry(Some(now), now, false, false),
-            RetryAction::Scan
+            decide_retry(delay, None, now, false, false),
+            RetryAction::WaitUntil(now + second)
         );
+        let due = Some(now + second);
         assert_eq!(
-            decide_retry(Some(now), later, false, false),
-            RetryAction::Scan
+            decide_retry(delay, due, now + second / 2, false, false),
+            RetryAction::WaitUntil(now + second)
         );
-        assert_eq!(decide_retry(Some(now), now, true, false), RetryAction::Idle);
-        assert_eq!(decide_retry(Some(now), now, false, true), RetryAction::Idle);
+        for late in [second, 2 * second] {
+            assert_eq!(
+                decide_retry(delay, due, now + late, false, false),
+                RetryAction::Scan
+            );
+        }
+        // Overdue, but an operation is running, a form is in use, or both.
+        for (busy, form_in_use) in [(true, false), (false, true), (true, true)] {
+            assert_eq!(
+                decide_retry(delay, due, now + 2 * second, busy, form_in_use),
+                RetryAction::Postpone
+            );
+        }
     }
 
     #[test]
