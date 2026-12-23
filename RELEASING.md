@@ -170,12 +170,10 @@ VERIFY_DIR="$(mktemp -d)"
     --signer-workflow gautamchauhan/wd-unlocker/.github/workflows/release.yml \
     --source-ref "refs/tags/v${VERSION}"
   sha256sum -c SHA256SUMS
-  jq -r .verificationMaterial.certificate.rawBytes "${PKG}.tar.gz.sigstore.json" \
-    | base64 -d \
-    | openssl x509 -inform DER -noout -text \
-    | grep -A1 -F '1.3.6.1.4.1.57264.1.23:' \
-    | grep -qx ' *\.\.release' \
-    || { echo "Not attested in the release environment"; exit 1; }
+  jq -r .verificationMaterial.certificate.rawBytes "${PKG}.tar.gz.sigstore.json" | base64 -d > cert.der
+  openssl x509 -inform DER -in cert.der -noout -text > cert.txt
+  grep -A1 -F '1.3.6.1.4.1.57264.1.23:' cert.txt | grep -x ' *\.\.release' \
+    || { echo "The certificate does not name the release environment"; exit 1; }
   echo "Published release verified"
 )
 STATUS=$?
