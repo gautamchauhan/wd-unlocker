@@ -18,8 +18,9 @@ pub fn has_unsafe_chars(text: &str) -> bool {
 ///
 /// Some invisible characters are part of normal text: joiners and variation selectors in emoji
 /// and in the spelling of some languages (Persian, Malayalam, ...), zero-width spaces between
-/// Khmer or Thai words. They are kept directly after a visible character that takes them, and
-/// replaced where they could only hide something: in ASCII text or in runs.
+/// Khmer or Thai words. They are kept directly after a visible character that takes them (a
+/// zero-width space also directly before one), and replaced where they could only hide something:
+/// in ASCII text or in runs.
 ///
 /// Only for display: keep the original wherever the text identifies something, such as a mount
 /// point that is going to be opened.
@@ -39,11 +40,20 @@ pub fn sanitize_for_display(text: &str) -> String {
         }
         rest = &rest[c.len_utf8()..];
 
-        let is_selector = matches!(c, '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}');
+        let is_mongolian_selector = matches!(c, '\u{180b}'..='\u{180d}' | '\u{180f}');
+        let is_selector = is_mongolian_selector
+            || matches!(c, '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}');
         let (is_safe, is_visible) = match c {
+            _ if is_mongolian_selector => (!has_selector && base.is_some_and(is_mongolian), false),
             _ if is_selector => (!has_selector && base.is_some_and(takes_selector), false),
             '\u{200c}' | '\u{200d}' => (base.is_some_and(takes_joiner), false),
-            '\u{200b}' => (base.is_some_and(takes_zero_width_space), false),
+            '\u{200b}' => {
+                // Words also follow numbers, spaces, and words in other scripts.
+                let next = rest.chars().next();
+                let is_break = base.is_some_and(takes_zero_width_space)
+                    || (base.is_some() && next.is_some_and(takes_zero_width_space));
+                (is_break, false)
+            }
             // Mongolian vowel separator.
             '\u{180e}' => (base.is_some_and(is_mongolian), false),
             _ => {
@@ -88,22 +98,28 @@ fn is_mongolian(base: char) -> bool {
 }
 
 /// Characters that can drive a terminal or break the GUI layout (controls, line and paragraph
-/// separators), visually reorder the text (bidirectional formatting), or hide in it. Invisible
-/// characters that some text needs are handled in [`sanitize_for_display`].
+/// separators), visually reorder the text (bidirectional formatting), or hide in it. The last
+/// group is everything Unicode calls default-ignorable, except the invisible characters that
+/// some text needs: those are handled in [`sanitize_for_display`].
 fn is_always_unsafe(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
             '\u{ad}' // soft hyphen
+                | '\u{34f}' // combining grapheme joiner
                 | '\u{61c}' // Arabic letter mark
+                | '\u{115f}'..='\u{1160}' // Hangul fillers
+                | '\u{17b4}'..='\u{17b5}' // Khmer inherent vowels, which Unicode deprecates
                 | '\u{200e}'..='\u{200f}' // directional marks
                 | '\u{2028}'..='\u{202e}' // separators, directional embeddings and overrides
                 | '\u{2060}'..='\u{206f}' // invisible operators, directional isolates
+                | '\u{3164}' // Hangul filler
                 | '\u{feff}' // byte order mark
-                | '\u{fff9}'..='\u{fffb}' // interlinear annotations
+                | '\u{ffa0}' // halfwidth Hangul filler
+                | '\u{fff0}'..='\u{fffb}' // reserved, interlinear annotations
                 | '\u{1bca0}'..='\u{1bca3}' // shorthand format controls
                 | '\u{1d173}'..='\u{1d17a}' // musical format controls
-                | '\u{e0000}'..='\u{e007f}' // tags
+                | '\u{e0000}'..='\u{e0fff}' // tags, reserved
         )
 }
 
@@ -124,13 +140,24 @@ mod tests {
         ];
         let invisible = [
             '\u{ad}',
+            '\u{34f}',
+            '\u{115f}',
+            '\u{1160}',
+            '\u{17b4}',
+            '\u{17b5}',
+            '\u{180b}',
+            '\u{180d}',
             '\u{180e}',
+            '\u{180f}',
             '\u{200b}',
             '\u{2060}',
             '\u{2064}',
             '\u{206a}',
             '\u{206f}',
+            '\u{3164}',
             '\u{feff}',
+            '\u{ffa0}',
+            '\u{fff0}',
             '\u{fff9}',
             '\u{fffb}',
             '\u{1bca0}',
@@ -140,6 +167,8 @@ mod tests {
             '\u{e0000}',
             '\u{e0041}',
             '\u{e007f}',
+            '\u{e0080}',
+            '\u{e0fff}',
         ];
         for bad in controls.into_iter().chain(bidi).chain(invisible) {
             // Next to ASCII, an emoji, and at either end.
@@ -177,8 +206,14 @@ mod tests {
             "\u{e14}\u{e35}\u{200b}\u{e21}\u{e32}\u{e01}",
             "\u{e94}\u{eb5}\u{200b}\u{eab}\u{ebc}\u{eb2}\u{e8d}",
             "\u{1000}\u{fe00}\u{200b}\u{aa61}\u{200b}",
-            // Mongolian vowel separator.
+            // Khmer and Thai words after a number, a Latin word, or a space.
+            "2020\u{200b}\u{1786}\u{17d2}\u{1793}\u{17b6}\u{17c6}",
+            "Passport\u{200b}\u{e14}\u{e35}",
+            "\u{1780} \u{200b}\u{1780}",
+            // Mongolian vowel separator and variation selectors, alone and together.
             "\u{182d}\u{180e}\u{1820}",
+            "\u{182d}\u{180b}\u{1820}\u{180f}",
+            "\u{182d}\u{180d}\u{180e}\u{1820}\u{180c}",
             // Flags of England, Scotland and Wales.
             "\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f} home",
             "\u{1f3f4}\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}",
@@ -211,7 +246,16 @@ mod tests {
             ("\u{1f4be}\u{200b}\u{200d}", "\u{1f4be}\u{fffd}\u{fffd}"),
             ("\u{1780}\u{200b}\u{200b}", "\u{1780}\u{200b}\u{fffd}"),
             ("\u{1780}\u{200b}\u{200d}", "\u{1780}\u{200b}\u{fffd}"),
+            // Before a Khmer letter too, only one is kept, and only between visible characters.
+            ("20\u{200b}\u{200b}\u{1780}", "20\u{fffd}\u{fffd}\u{1780}"),
+            ("20\u{200d}\u{200b}\u{1780}", "20\u{fffd}\u{fffd}\u{1780}"),
+            ("20\u{200b}\u{200d}\u{1780}", "20\u{fffd}\u{fffd}\u{1780}"),
+            ("20\u{200b}20\u{1780}", "20\u{fffd}20\u{1780}"),
+            ("\u{200b}\u{1780}", "\u{fffd}\u{1780}"),
             ("\u{1820}\u{180e}\u{180e}", "\u{1820}\u{180e}\u{fffd}"),
+            ("\u{1820}\u{180b}\u{180c}", "\u{1820}\u{180b}\u{fffd}"),
+            ("\u{1820}\u{180e}\u{180b}", "\u{1820}\u{180e}\u{fffd}"),
+            ("\u{845b}\u{180b}", "\u{845b}\u{fffd}"),
             // A selector does not make its base able to take a joiner.
             ("My\u{fe0f}\u{200d}Passport", "My\u{fffd}\u{fffd}Passport"),
             ("Backup 1\u{fe0f}\u{200d}", "Backup 1\u{fe0f}\u{fffd}"),
