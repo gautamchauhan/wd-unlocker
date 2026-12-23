@@ -163,6 +163,20 @@ impl DriveEntry {
             _ => None,
         }
     }
+
+    /// Whether this may only be the state of a drive scanned right after it was attached: it
+    /// could not be probed (yet), or it is unlocked but has no volume (yet). A missing helper
+    /// or capability is left out, as only an install fixes those.
+    fn may_not_be_ready(&self) -> bool {
+        let probe_may_succeed_later = matches!(
+            &self.probe,
+            DriveProbeState::SysfsFallback {
+                setup_issue: None | Some(SetupIssue::OpenDenied),
+                ..
+            }
+        );
+        probe_may_succeed_later || (self.is_unlocked() && self.volume.is_none())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -383,6 +397,12 @@ struct WdUnlockerApp {
     hotplug_pending: Option<DriveFingerprint>,
     /// Drive fingerprint taken at the start of the last completed scan.
     scanned_fingerprint: Option<DriveFingerprint>,
+    /// When to make the next extra scan for a drive that was not ready, and the delays of all
+    /// that are left (see `hotplug::retries_after_scan`).
+    retry_due: Option<Instant>,
+    retries_left: &'static [Duration],
+    /// Whether the latest scan is such an extra scan (see `start_retry_scan`).
+    scan_is_retry: bool,
 }
 
 impl Drop for WdUnlockerApp {
@@ -743,6 +763,9 @@ impl WdUnlockerApp {
             settled_frames: 0,
             hotplug_pending: None,
             scanned_fingerprint: None,
+            retry_due: None,
+            retries_left: &[],
+            scan_is_retry: false,
         };
 
         if let Some(mode) = opts.preview {
@@ -783,14 +806,19 @@ impl WdUnlockerApp {
         self.active_panel = ActivePanel::Main;
     }
 
+    /// Whether a rescan would disturb the user. A typed password counts too: a rescan sets
+    /// `busy`, which would make the password field read-only (dropping keystrokes) until the
+    /// scan finishes.
+    fn form_in_use(&self) -> bool {
+        self.active_panel != ActivePanel::Main || !self.password.is_empty()
+    }
+
     /// Refresh the drive list after a hotplug change once nothing would be disturbed by it.
     fn apply_pending_hotplug(&mut self, ctx: &egui::Context) {
         let Some(pending) = self.hotplug_pending.as_ref() else {
             return;
         };
-        // A typed password counts as a form in use: a rescan sets `busy`, which would make the
-        // password field read-only (dropping keystrokes) until the scan finishes.
-        let form_in_use = self.active_panel != ActivePanel::Main || !self.password.is_empty();
+        let form_in_use = self.form_in_use();
         let action = hotplug::decide(
             pending,
             self.scanned_fingerprint.as_ref(),
@@ -808,6 +836,55 @@ impl WdUnlockerApp {
         }
     }
 
+    /// Schedule an extra scan after a completed one if a drive that just changed is not ready.
+    fn plan_retries(&mut self, drives: &[DriveEntry], fingerprint: &DriveFingerprint) {
+        let unready: Vec<&str> = drives
+            .iter()
+            .filter(|entry| entry.may_not_be_ready())
+            .map(|entry| entry.drive.block_name.as_str())
+            .collect();
+        self.retries_left = if self.post_unlock_polls.is_empty() {
+            hotplug::retries_after_scan(
+                self.scanned_fingerprint.as_ref(),
+                fingerprint,
+                &unready,
+                self.retries_left,
+            )
+        } else {
+            // These already scan again a few times.
+            &[]
+        };
+        self.retry_due = self
+            .retries_left
+            .first()
+            .map(|delay| Instant::now() + *delay);
+    }
+
+    fn run_due_retry(&mut self, ctx: &egui::Context) {
+        match hotplug::decide_retry(
+            self.retry_due,
+            Instant::now(),
+            self.busy,
+            self.form_in_use(),
+        ) {
+            hotplug::RetryAction::Idle => {}
+            hotplug::RetryAction::WakeAfter(wait) => ctx.request_repaint_after(wait),
+            hotplug::RetryAction::Scan => self.start_retry_scan(ctx),
+        }
+    }
+
+    /// Scan again in the background. Unlike `start_refresh` this does not set `busy`, so the
+    /// window does not flicker and the password field keeps accepting input. If the user starts
+    /// an operation or a form meanwhile, the result is dropped.
+    fn start_retry_scan(&mut self, ctx: &egui::Context) {
+        self.retry_due = None;
+        self.retries_left = self.retries_left.get(1..).unwrap_or_default();
+        self.scan_is_retry = true;
+        if self.preview_mode.is_none() {
+            self.spawn_scan(ctx, false);
+        }
+    }
+
     fn start_refresh(&mut self, ctx: &egui::Context, clear_banner: bool) {
         if let Some(mode) = self.preview_mode {
             self.drives = build_preview_drives(mode);
@@ -818,7 +895,7 @@ impl WdUnlockerApp {
         }
 
         self.op_gen = self.op_gen.wrapping_add(1);
-        let gen = self.op_gen;
+        self.scan_is_retry = false;
         self.busy = true;
         self.busy_label = "Scanning for WD drives...".to_string();
         if clear_banner {
@@ -826,7 +903,12 @@ impl WdUnlockerApp {
             self.post_unlock_polls.clear();
             self.hide_form_until_unlocked = false;
         }
+        self.spawn_scan(ctx, clear_banner);
+    }
 
+    /// Scan on a background thread, which reports with `WorkerMsg::Refreshed`.
+    fn spawn_scan(&self, ctx: &egui::Context, clear_banner: bool) {
+        let gen = self.op_gen;
         let tx = self.tx.clone();
         let ctx_clone = ctx.clone();
         std::thread::spawn(move || {
@@ -1213,6 +1295,15 @@ impl WdUnlockerApp {
                     if gen != self.op_gen {
                         continue;
                     }
+                    if self.scan_is_retry && self.form_in_use() {
+                        // The user started typing during the scan: try again afterwards.
+                        self.retry_due = Some(Instant::now());
+                        continue;
+                    }
+                    // A retry leaves the focus alone if the password field was already there.
+                    let focus_password = !self.scan_is_retry
+                        || !self.selected_drive().is_some_and(DriveEntry::is_locked);
+                    self.plan_retries(&drives, &fingerprint);
                     self.scanned_fingerprint = Some(fingerprint);
                     self.busy = false;
                     self.busy_label.clear();
@@ -1259,7 +1350,7 @@ impl WdUnlockerApp {
                             self.hide_form_until_unlocked = false;
                         }
                         Some((_, _, true, _)) => {
-                            if !self.hide_form_until_unlocked {
+                            if !self.hide_form_until_unlocked && focus_password {
                                 self.focus_password_next_frame = true;
                             }
                         }
@@ -2516,6 +2607,7 @@ impl eframe::App for WdUnlockerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.process_messages(ctx);
         self.apply_pending_hotplug(ctx);
+        self.run_due_retry(ctx);
 
         let dark_mode = match self.theme_override {
             Some(ThemeOverride::Dark) => true,

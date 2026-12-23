@@ -1,6 +1,6 @@
 //! Background detection of WD drives being connected or removed.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use wd_core::detect::{wd_drive_fingerprint, DriveFingerprint};
 
@@ -92,6 +92,71 @@ pub fn decide(
     }
 }
 
+/// How long to wait before each extra scan for a drive that was scanned before it was ready:
+/// udev may still have to grant access to its `/dev/sg*` node, and udisks to export its
+/// volume. Neither changes the fingerprint, so the watcher does not report it.
+const RETRY_DELAYS: &[Duration] = &[Duration::from_secs(1), Duration::from_secs(3)];
+
+/// The delays of the extra scans still to make after a completed scan (`scanned`), of which
+/// `left` remained before it.
+///
+/// A drive that is not ready (its block name is in `unready`) gets a full set if it changed
+/// since the `previous` scan. If it did not, only the scans `left` are made, so a drive that
+/// never gets ready is not scanned forever. The first scan starts none: its drives may have
+/// been attached long ago.
+pub fn retries_after_scan(
+    previous: Option<&DriveFingerprint>,
+    scanned: &DriveFingerprint,
+    unready: &[&str],
+    left: &'static [Duration],
+) -> &'static [Duration] {
+    let Some(previous) = previous else {
+        return &[];
+    };
+    if unready.is_empty() {
+        return &[];
+    }
+    let changed = scanned
+        .iter()
+        .any(|drive| unready.contains(&drive.0.as_str()) && !previous.contains(drive));
+    if changed {
+        RETRY_DELAYS
+    } else {
+        left
+    }
+}
+
+/// What to do about the next extra scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetryAction {
+    /// Nothing for now.
+    Idle,
+    /// Decide again after this long.
+    WakeAfter(Duration),
+    /// Scan now.
+    Scan,
+}
+
+/// Decide whether to make the extra scan that is `due`. Like a hotplug rescan (see [`decide`])
+/// it never interrupts a running operation or a form in use, but stays due until they end.
+pub fn decide_retry(
+    due: Option<Instant>,
+    now: Instant,
+    busy: bool,
+    form_in_use: bool,
+) -> RetryAction {
+    let Some(due) = due else {
+        return RetryAction::Idle;
+    };
+    if busy || form_in_use {
+        RetryAction::Idle
+    } else if now < due {
+        RetryAction::WakeAfter(due - now)
+    } else {
+        RetryAction::Scan
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -165,7 +230,7 @@ mod tests {
 
     #[test]
     fn watcher_reports_initial_state_then_each_change_and_stops_when_told_to() {
-        use std::sync::{Arc, Mutex};
+        use std::sync::mpsc::{self, RecvTimeoutError};
 
         // First poll (no baseline) reports the initial state; then: no change, drive attached
         // (no sg node yet), sg node appears, no change, drive removed. Afterwards the source
@@ -191,17 +256,96 @@ mod tests {
             fp
         };
 
-        let seen: Arc<Mutex<Vec<DriveFingerprint>>> = Arc::default();
-        let seen_in_watcher = Arc::clone(&seen);
-        let handle = spawn_watcher_with(Duration::from_millis(1), source, move |fingerprint| {
-            let mut seen = seen_in_watcher.lock().unwrap();
-            seen.push(fingerprint);
-            seen.len() < 4
+        // Bounded waits, so that a watcher that reports too little or never stops fails the test
+        // instead of hanging it.
+        let timeout = Duration::from_secs(10);
+        let (tx, rx) = mpsc::channel();
+        let mut reports = 0;
+        spawn_watcher_with(Duration::from_millis(1), source, move |fingerprint| {
+            tx.send(fingerprint).unwrap();
+            reports += 1;
+            reports < 4
         })
         .unwrap();
-        handle.join().unwrap();
+        for fingerprint in expected {
+            assert_eq!(rx.recv_timeout(timeout), Ok(fingerprint));
+        }
+        // The callback, and with it `tx`, is dropped when the thread ends.
+        assert_eq!(
+            rx.recv_timeout(timeout),
+            Err(RecvTimeoutError::Disconnected)
+        );
+    }
 
-        assert_eq!(*seen.lock().unwrap(), expected);
+    #[test]
+    fn a_changed_drive_that_is_not_ready_gets_a_few_retries() {
+        let attached = vec![entry("sdb", "7", None, false)];
+        let with_sg = vec![entry("sdb", "7", Some("/dev/sg1"), false)];
+        let with_partitions = vec![entry("sdb", "7", Some("/dev/sg1"), true)];
+
+        // Every step of the drive appearing starts over: any of them may be scanned too early.
+        for (previous, scanned) in [
+            (&vec![], &attached),
+            (&attached, &with_sg),
+            (&with_sg, &with_partitions),
+        ] {
+            assert_eq!(
+                retries_after_scan(Some(previous), scanned, &["sdb"], &[]),
+                RETRY_DELAYS
+            );
+        }
+        assert!((1..=2).contains(&RETRY_DELAYS.len()));
+    }
+
+    #[test]
+    fn retries_run_out_if_the_drive_never_gets_ready() {
+        let fp = vec![entry("sdb", "7", Some("/dev/sg1"), true)];
+        let mut left = RETRY_DELAYS;
+        for _ in RETRY_DELAYS {
+            // One retry ran, and found nothing new.
+            left = retries_after_scan(Some(&fp), &fp, &["sdb"], &left[1..]);
+        }
+        assert!(left.is_empty());
+        assert!(retries_after_scan(Some(&fp), &fp, &["sdb"], left).is_empty());
+    }
+
+    #[test]
+    fn retries_stop_once_every_drive_is_ready() {
+        let before = vec![];
+        let fp = vec![entry("sdb", "7", Some("/dev/sg1"), true)];
+        assert!(retries_after_scan(Some(&before), &fp, &[], RETRY_DELAYS).is_empty());
+        assert!(retries_after_scan(Some(&fp), &fp, &[], RETRY_DELAYS).is_empty());
+    }
+
+    #[test]
+    fn a_drive_that_did_not_just_change_starts_no_retries() {
+        let old = vec![entry("sdb", "7", Some("/dev/sg1"), true)];
+        let both = vec![old[0].clone(), entry("sdc", "9", Some("/dev/sg2"), true)];
+        // The newly attached sdc is ready; sdb was already not ready before.
+        assert!(retries_after_scan(Some(&old), &both, &["sdb"], &[]).is_empty());
+        // The first scan cannot tell when a drive was attached.
+        assert!(retries_after_scan(None, &old, &["sdb"], &[]).is_empty());
+    }
+
+    #[test]
+    fn a_due_retry_waits_for_operations_and_forms() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(1);
+        assert_eq!(decide_retry(None, now, false, false), RetryAction::Idle);
+        assert_eq!(
+            decide_retry(Some(later), now, false, false),
+            RetryAction::WakeAfter(Duration::from_secs(1))
+        );
+        assert_eq!(
+            decide_retry(Some(now), now, false, false),
+            RetryAction::Scan
+        );
+        assert_eq!(
+            decide_retry(Some(now), later, false, false),
+            RetryAction::Scan
+        );
+        assert_eq!(decide_retry(Some(now), now, true, false), RetryAction::Idle);
+        assert_eq!(decide_retry(Some(now), now, false, true), RetryAction::Idle);
     }
 
     #[test]

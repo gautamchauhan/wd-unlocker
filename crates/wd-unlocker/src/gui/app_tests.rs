@@ -160,3 +160,131 @@ fn rejected_password_edits_explain_why_in_the_banner() {
     assert_eq!(gui.app.new_password.take_rejected_edit(), None);
     assert_eq!(gui.app.confirm_password.take_rejected_edit(), None);
 }
+
+fn not_ready() -> super::DriveProbeState {
+    super::DriveProbeState::SysfsFallback {
+        likely_unlocked: false,
+        setup_issue: Some(super::SetupIssue::OpenDenied),
+    }
+}
+
+/// Delivers a finished scan of the preview drive, just attached, with `probe` as its state.
+fn finish_scan(gui: &mut Harness, probe: super::DriveProbeState) {
+    let mut drives = super::build_preview_drives(PreviewMode::Locked);
+    drives[0].probe = probe;
+    let msg = super::WorkerMsg::Refreshed {
+        gen: gui.app.op_gen,
+        drives,
+        clear_banner: false,
+        fingerprint: vec![(
+            "sda".into(),
+            Some("7".into()),
+            Some("/dev/sg0".into()),
+            false,
+        )],
+    };
+    gui.app.tx.send(msg).unwrap();
+    gui.frame(vec![]);
+}
+
+/// Makes the scheduled retry due now, and draws the frame that starts it. (In preview mode it
+/// scans nothing; `finish_scan` delivers the result.)
+fn run_retry(gui: &mut Harness) {
+    assert!(gui.app.retry_due.is_some());
+    gui.app.retry_due = Some(std::time::Instant::now());
+    gui.frame(vec![]);
+}
+
+#[test]
+fn only_states_that_may_pass_by_themselves_are_retried() {
+    use super::{DriveProbeState, SetupIssue};
+
+    let locked = super::build_preview_drives(PreviewMode::Locked).remove(0);
+    let unlocked = super::build_preview_drives(PreviewMode::Unlocked).remove(0);
+    let with_issue = |setup_issue| {
+        let mut entry = locked.clone();
+        entry.probe = DriveProbeState::SysfsFallback {
+            likely_unlocked: false,
+            setup_issue,
+        };
+        entry
+    };
+    assert!(!locked.may_not_be_ready());
+    assert!(!unlocked.may_not_be_ready());
+
+    assert!(with_issue(Some(SetupIssue::OpenDenied)).may_not_be_ready());
+    assert!(with_issue(None).may_not_be_ready());
+    let mut no_volume = unlocked;
+    no_volume.volume = None;
+    assert!(no_volume.may_not_be_ready());
+
+    // Only running install.sh helps with these.
+    assert!(!with_issue(Some(SetupIssue::HelperNotFound)).may_not_be_ready());
+    assert!(!with_issue(Some(SetupIssue::RawIoDenied)).may_not_be_ready());
+}
+
+#[test]
+fn an_attached_drive_that_is_not_ready_is_scanned_again_a_few_times() {
+    let mut gui = Harness::new(PreviewMode::Empty);
+    gui.app.scanned_fingerprint = Some(vec![]);
+    finish_scan(&mut gui, not_ready());
+    let mut retries = 0;
+    while gui.app.retry_due.is_some() {
+        run_retry(&mut gui);
+        assert!(gui.app.retry_due.is_none(), "one retry at a time");
+        assert!(!gui.app.busy, "a retry does not block or redraw the window");
+        finish_scan(&mut gui, not_ready());
+        retries += 1;
+        assert!(retries <= 2);
+    }
+    assert_eq!(retries, 2);
+}
+
+#[test]
+fn a_retry_that_finds_the_drive_ready_updates_it_without_moving_the_focus() {
+    let ready = super::build_preview_drives(PreviewMode::Locked)
+        .remove(0)
+        .probe;
+    let mut gui = Harness::new(PreviewMode::Empty);
+    gui.app.scanned_fingerprint = Some(vec![]);
+    let password_focused = |gui: &Harness| {
+        gui.ctx
+            .memory(|m| m.has_focus(egui::Id::new(PW_INPUT_ID_KEY)))
+    };
+    finish_scan(&mut gui, not_ready());
+    assert!(password_focused(&gui));
+    gui.ctx
+        .memory_mut(|m| m.surrender_focus(egui::Id::new(PW_INPUT_ID_KEY)));
+
+    run_retry(&mut gui);
+    finish_scan(&mut gui, ready);
+    assert!(gui.app.drives[0].setup_issue().is_none());
+    assert!(gui.app.retry_due.is_none());
+    assert!(!password_focused(&gui));
+}
+
+#[test]
+fn a_retry_never_touches_a_password_being_typed() {
+    let ready = super::build_preview_drives(PreviewMode::Locked)
+        .remove(0)
+        .probe;
+    let mut gui = Harness::new(PreviewMode::Empty);
+    gui.app.scanned_fingerprint = Some(vec![]);
+    finish_scan(&mut gui, not_ready());
+
+    // Typing starts while the retry runs: its result is dropped.
+    run_retry(&mut gui);
+    gui.type_into(PW_INPUT_ID_KEY, "abc");
+    finish_scan(&mut gui, ready.clone());
+    assert_eq!(&*gui.app.password, "abc");
+    assert!(gui.app.drives[0].setup_issue().is_some());
+
+    // The retry stays due, and runs once the field is empty again.
+    gui.frame(vec![]);
+    assert!(gui.app.retry_due.is_some());
+    gui.app.clear_password();
+    gui.frame(vec![]);
+    assert!(gui.app.retry_due.is_none());
+    finish_scan(&mut gui, ready);
+    assert!(gui.app.drives[0].setup_issue().is_none());
+}
