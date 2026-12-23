@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use serde::Serialize;
-use wd_core::detect::{detect_wd_drives, DetectedDrive};
+use wd_core::detect::{detect_wd_drives, find_block_for_sg, sg_attach_id, DetectedDrive};
 use wd_core::format_size;
 use wd_core::ipc::{
     change_drive_password, disable_drive_password, probe_drive, set_drive_password, unlock_drive,
@@ -46,6 +46,42 @@ extern "C" fn restore_echo_signal_handler(sig: libc::c_int) {
 struct TargetDevice {
     sg_device: String,
     block_name: Option<String>,
+    /// Which drive had the `sg_device` name when it was chosen.
+    attach_id: Option<String>,
+    /// `sg_attach_id`, except in tests, which have no real drive.
+    read_attach_id: fn(&str) -> Option<String>,
+}
+
+impl TargetDevice {
+    fn new(sg_device: String, block_name: Option<String>) -> Self {
+        Self {
+            attach_id: sg_attach_id(&sg_device),
+            read_attach_id: sg_attach_id,
+            sg_device,
+            block_name,
+        }
+    }
+
+    /// Run a password operation on the drive's `/dev/sg*` path, unless the drive was removed or
+    /// replaced since it was chosen. A password prompt can stay open for any length of time, and
+    /// another drive may have the same path by the time it is answered.
+    fn send_password<T>(
+        &self,
+        op: impl FnOnce(&str) -> Result<T, HelperError>,
+    ) -> Result<T, HelperError> {
+        let device = &self.sg_device;
+        let message = match &self.attach_id {
+            None => format!("{device} is not a connected USB drive, so the password was not sent."),
+            chosen if (self.read_attach_id)(device) == *chosen => return op(device),
+            Some(_) => format!(
+                "The drive at {device} changed while waiting for the password, so the password was not sent. Check that the right drive is connected and run the command again."
+            ),
+        };
+        Err(HelperError {
+            kind: ErrorKind::DeviceNotFound,
+            message,
+        })
+    }
 }
 
 #[derive(Serialize)]
@@ -384,7 +420,7 @@ fn cmd_unlock(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    match unlock_drive(&target.sg_device, password) {
+    match target.send_password(|sg| unlock_drive(sg, password)) {
         Ok(UnlockOutcome::Unlocked) => {
             println!("Device unlocked successfully.");
             rescan_if_needed(target.block_name.as_deref(), true);
@@ -575,7 +611,7 @@ fn cmd_set_password(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    match set_drive_password(&target.sg_device, new_password, normalized_hint) {
+    match target.send_password(|sg| set_drive_password(sg, new_password, normalized_hint)) {
         Ok(SetPasswordOutcome::PasswordSet) => {
             println!(
                 "Hardware password lock enabled. The drive remains accessible for this session and will require your password the next time it is reconnected."
@@ -784,12 +820,9 @@ fn cmd_change_password(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    match change_drive_password(
-        &target.sg_device,
-        current_password,
-        new_password,
-        hint_update,
-    ) {
+    match target
+        .send_password(|sg| change_drive_password(sg, current_password, new_password, hint_update))
+    {
         Ok(ChangePasswordOutcome { hint_warning }) => {
             println!("Hardware password changed successfully.");
             if let Some(warn) = hint_warning {
@@ -916,7 +949,7 @@ fn cmd_disable_password(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    match disable_drive_password(&target.sg_device, current_password) {
+    match target.send_password(|sg| disable_drive_password(sg, current_password)) {
         Ok(DisablePasswordOutcome::Disabled { hint_warning }) => {
             println!(
                 "Hardware password lock disabled. The drive will no longer require a password when connected."
@@ -1020,10 +1053,7 @@ fn resolve_target(device_arg: Option<&str>, prefer_locked: bool) -> Result<Targe
         if dev.starts_with("/dev/sg") {
             let (sg_name, _) = validate_sg_path(dev).map_err(|e| e.to_string())?;
             let block_name = find_block_for_sg(&sg_name);
-            return Ok(TargetDevice {
-                sg_device: dev.to_string(),
-                block_name,
-            });
+            return Ok(TargetDevice::new(dev.to_string(), block_name));
         }
         if let Some(block_name) = dev.strip_prefix("/dev/") {
             udisks::validate_block_name(block_name)?;
@@ -1039,10 +1069,10 @@ fn resolve_target(device_arg: Option<&str>, prefer_locked: bool) -> Result<Targe
                     .collect();
                 names.sort();
                 if let Some(sg) = names.into_iter().next() {
-                    return Ok(TargetDevice {
-                        sg_device: format!("/dev/{sg}"),
-                        block_name: Some(block_name.to_string()),
-                    });
+                    return Ok(TargetDevice::new(
+                        format!("/dev/{sg}"),
+                        Some(block_name.to_string()),
+                    ));
                 }
             }
             return Err(format!(
@@ -1079,21 +1109,6 @@ fn resolve_target(device_arg: Option<&str>, prefer_locked: bool) -> Result<Targe
     ))
 }
 
-fn find_block_for_sg(sg_name: &str) -> Option<String> {
-    let block_dir = Path::new("/sys/class/scsi_generic")
-        .join(sg_name)
-        .join("device")
-        .join("block");
-    let entries = fs::read_dir(block_dir).ok()?;
-    let mut names: Vec<String> = entries
-        .flatten()
-        .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|n| n.starts_with("sd"))
-        .collect();
-    names.sort();
-    names.into_iter().next()
-}
-
 fn drive_target(drive: &DetectedDrive) -> Result<TargetDevice, String> {
     let sg_device = drive.sg_device.clone().ok_or_else(|| {
         format!(
@@ -1101,10 +1116,7 @@ fn drive_target(drive: &DetectedDrive) -> Result<TargetDevice, String> {
             drive.block_device, drive.model
         )
     })?;
-    Ok(TargetDevice {
-        sg_device,
-        block_name: Some(drive.block_name.clone()),
-    })
+    Ok(TargetDevice::new(sg_device, Some(drive.block_name.clone())))
 }
 
 fn read_line_zeroized<R: Read>(reader: &mut R, label: &str) -> io::Result<Zeroizing<String>> {
@@ -1418,6 +1430,43 @@ mod tests {
 
         let mut cur_two_cr_over = Cursor::new(format!("{exact}\n{exact}\r").into_bytes());
         assert!(read_two_passwords_from_reader(&mut cur_two_cr_over).is_err());
+    }
+
+    #[test]
+    fn a_password_is_only_sent_while_the_chosen_drive_is_attached() {
+        let send = |chosen: Option<&str>, read_attach_id: fn(&str) -> Option<String>| {
+            let target = TargetDevice {
+                sg_device: "/dev/sg1".to_string(),
+                block_name: None,
+                attach_id: chosen.map(str::to_string),
+                read_attach_id,
+            };
+            let mut sent_to = None;
+            let result = target.send_password(|sg| {
+                sent_to = Some(sg.to_string());
+                Ok(())
+            });
+            (result, sent_to)
+        };
+        let same_drive = |sg: &str| (sg == "/dev/sg1").then(|| "7".to_string());
+
+        let (result, sent_to) = send(Some("7"), same_drive);
+        assert!(result.is_ok());
+        assert_eq!(sent_to.as_deref(), Some("/dev/sg1"));
+
+        for (chosen, now, reason) in [
+            (Some("6"), same_drive as fn(&str) -> _, "changed while"),
+            (Some("7"), |_| None, "changed while"),
+            (None, |_| None, "not a connected USB drive"),
+            (None, same_drive, "not a connected USB drive"),
+        ] {
+            let (result, sent_to) = send(chosen, now);
+            let err = result.unwrap_err();
+            assert_eq!(err.kind, ErrorKind::DeviceNotFound);
+            assert!(err.message.contains(reason), "{err:?}");
+            assert!(err.message.contains("password was not sent"), "{err:?}");
+            assert_eq!(sent_to, None);
+        }
     }
 
     struct OneByteReader<'a>(&'a [u8]);
