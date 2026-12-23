@@ -32,6 +32,7 @@ struct Harness {
     app: WdUnlockerApp,
 }
 
+mod fields;
 mod retries;
 
 impl Harness {
