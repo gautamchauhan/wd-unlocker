@@ -127,9 +127,10 @@ fn password_operations_do_not_start_once_their_drive_is_gone() {
         ),
     ];
     for (preview, start) in operations {
+        // The app's own check runs here, on a drive that does not exist. Its device path is not
+        // valid either, so the helper refuses it should an operation start anyway.
         let mut gui = Harness::new(preview);
-        gui.app.is_still_attached = |_| false;
-        // Not a valid device path, so the helper refuses it should an operation start anyway.
+        gui.app.drives[0].drive.block_name = "sdzz".to_string();
         gui.app.drives[0].drive.sg_device = Some("/dev/sg-none".to_string());
 
         // Preview mode turns operations off, so leave it to start one. It is on again when the
