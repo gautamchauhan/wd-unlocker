@@ -8,7 +8,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **App icon:** a new flat icon, an open padlock whose body is a drive, replaces the closed padlock on a glossy shield. Sizes from 16 to 32 px use a simplified version. The SVG sources and `scripts/render-icons.sh` are now in the repository.
 - **Project name in docs and scripts:** the README, `CONTRIBUTING.md`, `RELEASING.md`, `SECURITY.md`, the issue forms, and the `install.sh` / `uninstall.sh` banners and messages now call the project **Disk Unlocker for Western Digital**, matching the app, instead of "WD Unlocker". The README no longer describes the window as a "Western Digital hardware UI", and the Applications menu entry's description now matches the About dialog ("Unlock Western Digital hardware-encrypted drives without root access"). `wd-unlocker` stays as the repository, package, command, and file name, so signed releases keep verifying against `gautamchauhan/wd-unlocker`.
+- **Password hint form:** a hint with an invisible or control character is now refused with a message that says so, instead of "Invalid character".
+
+### Fixed
+- **Different drive under the same name:** if another drive takes the same device name (such as `/dev/sda`) while a password form is open, the form now closes, and the password is not sent to the new drive. Unplugging and reconnecting the same drive also closes the form.
+- **Drive scanned too early:** a drive that was scanned before the system had finished setting it up is now scanned again automatically, so the setup note or a missing volume no longer stays until you click **Scan**.
+- **Keyboard focus:** buttons now show a visible focus ring when reached with the keyboard, in both the light and dark themes.
+- **Narrow layouts:** volume names that have no room are left out of the volume summary row and the **Open in Files** button instead of overflowing.
+- **`--preview` errors:** the error for a missing `--preview` state now lists every state, including `about`.
+
+### Security
+- **Drive-reported text:** control, text-direction, and invisible characters in the drive model, USB serial, volume label, and UDisks2 error messages are now shown as `U+FFFD`, in the GUI, the CLI, and `--json` output, as password hints already were. The set of replaced characters now includes invisible ones. Zero-width spaces in Khmer, Thai, Lao, and Myanmar text, and emoji sequences, are kept.
+- **`install.sh` architecture check:** the installer now refuses binaries built for another architecture, before installing them or granting `cap_sys_rawio`.
+- **Release binaries:** they no longer contain paths from the machine that built them, and `scripts/package-release.sh` fails if they do.
 
 ## [0.3.0] - 2026-12-07
 
