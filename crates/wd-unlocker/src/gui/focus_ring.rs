@@ -90,9 +90,8 @@ mod tests {
             self.shapes = output.shapes;
         }
 
-        /// Presses Tab, then runs two more frames: password fields change size slightly when
-        /// they lose focus, and `read_response` may return positions from the frame before
-        /// the last one.
+        /// Presses Tab, then runs two more frames, because `read_response` may return positions
+        /// from the frame before the last one.
         fn tab(&mut self) {
             self.frame(vec![Event::Key {
                 key: Key::Tab,

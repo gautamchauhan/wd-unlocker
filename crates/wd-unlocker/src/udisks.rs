@@ -157,20 +157,21 @@ fn dbus_get_property(
 }
 
 fn find_mount_in_proc(dev_path: &str) -> Option<String> {
-    let content = fs::read_to_string("/proc/mounts").ok()?;
-    for line in content.lines() {
-        let mut cols = line.split_whitespace();
-        let Some(dev) = cols.next() else {
-            continue;
-        };
-        let Some(mnt) = cols.next() else {
-            continue;
-        };
-        if dev == dev_path {
-            return Some(unescape_mount_path(mnt));
-        }
-    }
-    None
+    find_mount_in(&fs::read("/proc/mounts").ok()?, dev_path)
+}
+
+/// Where `dev_path` is mounted according to `mounts`, in the format of `/proc/mounts`. A line that
+/// is not valid UTF-8 is skipped, so it cannot hide the others.
+fn find_mount_in(mounts: &[u8], dev_path: &str) -> Option<String> {
+    mounts
+        .split(|&b| b == b'\n')
+        .filter_map(|line| std::str::from_utf8(line).ok())
+        .find_map(|line| {
+            let mut fields = line.split(' ');
+            let is_dev = fields.next() == Some(dev_path);
+            let mount_point = fields.next()?;
+            is_dev.then(|| unescape_mount_path(mount_point))
+        })
 }
 
 fn unescape_mount_path(raw: &str) -> String {
@@ -396,6 +397,30 @@ mod tests {
             );
             assert!(udisks_block_object_path(bad).is_err());
         }
+    }
+
+    #[test]
+    fn a_mount_path_that_is_not_utf8_does_not_hide_the_other_mounts() {
+        let mounts = b"/dev/sda1 /boot ext4 rw 0 0\n\
+            /dev/sdc1 /media/user/Caf\xe9 ext4 rw 0 0\n\
+            /dev/sdb1 /media/user/My\\040Passport ntfs3 rw 0 0\n";
+        assert_eq!(
+            find_mount_in(mounts, "/dev/sdb1").as_deref(),
+            Some("/media/user/My Passport")
+        );
+        assert_eq!(find_mount_in(mounts, "/dev/sda1").as_deref(), Some("/boot"));
+        assert_eq!(find_mount_in(mounts, "/dev/sdc1"), None);
+        assert_eq!(find_mount_in(mounts, "/dev/sdb"), None);
+    }
+
+    #[test]
+    fn only_ascii_spaces_separate_the_fields_of_a_mount() {
+        // The kernel escapes space, tab, newline, and backslash in a path, but no other whitespace.
+        let mounts = "/dev/sdb1 /media/user/My\u{3000}Photos\u{a0}2020 exfat rw 0 0\n";
+        assert_eq!(
+            find_mount_in(mounts.as_bytes(), "/dev/sdb1").as_deref(),
+            Some("/media/user/My\u{3000}Photos\u{a0}2020")
+        );
     }
 
     #[test]

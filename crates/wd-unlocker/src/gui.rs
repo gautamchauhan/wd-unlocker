@@ -86,6 +86,8 @@ struct DriveEntry {
     drive: DetectedDrive,
     probe: DriveProbeState,
     volume: Option<VolumeInfo>,
+    /// `hotplug::was_just_attached` when the scan found the drive.
+    just_attached: bool,
 }
 
 const PW_INPUT_ID_KEY: &str = "wd_unlocker_password_input";
@@ -622,6 +624,7 @@ fn build_preview_drives(mode: PreviewMode) -> Vec<DriveEntry> {
             hint,
         }),
         volume,
+        just_attached: false,
     }];
 
     if mode == PreviewMode::UnlockedWarning {
@@ -644,6 +647,7 @@ fn build_preview_drives(mode: PreviewMode) -> Vec<DriveEntry> {
                 hint: Some("Backup archive".to_string()),
             }),
             volume: None,
+            just_attached: false,
         });
     }
 
@@ -719,11 +723,26 @@ fn probe_state(helper: &HelperLock, drive: &DetectedDrive) -> DriveProbeState {
 fn scan_drives(helper: &HelperLock) -> ScanResult {
     // Taken before detection so any change after this point is still rescanned.
     let fingerprint = wd_drive_fingerprint();
-    let detected = detect_wd_drives();
-    let mut entries: Vec<DriveEntry> = detected
+    let drives = probe_drives(detect_wd_drives(), |drive| probe_state(helper, drive));
+    (drives, fingerprint)
+}
+
+fn probe_drives(
+    detected: Vec<DetectedDrive>,
+    probe: impl Fn(&DetectedDrive) -> DriveProbeState,
+) -> Vec<DriveEntry> {
+    // Probes can take many seconds, so look at the age of every drive before the first one.
+    let detected: Vec<(DetectedDrive, bool)> = detected
         .into_iter()
         .map(|drive| {
-            let probe = probe_state(helper, &drive);
+            let just_attached = hotplug::was_just_attached(&drive);
+            (drive, just_attached)
+        })
+        .collect();
+    let mut entries: Vec<DriveEntry> = detected
+        .into_iter()
+        .map(|(drive, just_attached)| {
+            let probe = probe(&drive);
             let is_hw_unlocked = matches!(
                 &probe,
                 DriveProbeState::Hardware(p)
@@ -738,6 +757,7 @@ fn scan_drives(helper: &HelperLock) -> ScanResult {
                 drive,
                 probe,
                 volume,
+                just_attached,
             }
         })
         .collect();
@@ -756,7 +776,7 @@ fn scan_drives(helper: &HelperLock) -> ScanResult {
             .cmp(&rank(b))
             .then_with(|| a.drive.block_name.cmp(&b.drive.block_name))
     });
-    (entries, fingerprint)
+    entries
 }
 
 impl WdUnlockerApp {
@@ -971,18 +991,19 @@ impl WdUnlockerApp {
         drives: &[DriveEntry],
         fingerprint: &DriveFingerprint,
     ) {
+        // The first scan has no earlier one to compare with, so there the age of the drive counts.
+        let is_first_scan = self.scanned_fingerprint.is_none();
+        let no_drives = DriveFingerprint::new();
+        let previous = self.scanned_fingerprint.as_ref().unwrap_or(&no_drives);
         let unready: Vec<&str> = drives
             .iter()
             .filter(|entry| entry.may_not_be_ready())
+            .filter(|entry| !is_first_scan || entry.just_attached)
             .map(|entry| entry.drive.block_name.as_str())
             .collect();
         self.retries = if self.post_unlock_polls.is_empty() {
-            self.retries.after_scan(
-                was_retry,
-                self.scanned_fingerprint.as_ref(),
-                fingerprint,
-                &unready,
-            )
+            self.retries
+                .after_scan(was_retry, previous, fingerprint, &unready)
         } else {
             // These already scan again a few times.
             hotplug::Retries::default()
@@ -2024,9 +2045,44 @@ fn paint_button_icon(painter: &egui::Painter, center: Pos2, icon: ButtonIcon, co
     }
 }
 
+/// Frame around a text field, with a thicker border when the field has the focus or is invalid.
+/// The border grows inwards over the frame's margin, so that nothing moves.
+fn text_field_frame(
+    ui: &mut egui::Ui,
+    has_focus: bool,
+    is_invalid: bool,
+    margin_y: i8,
+    palette: &WdPalette,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    let corner_radius = CornerRadius::same(8);
+    let frame = egui::Frame::NONE
+        .fill(palette.input_bg)
+        .stroke(Stroke::new(1.0_f32, palette.input_border))
+        .corner_radius(corner_radius)
+        .inner_margin(egui::Margin::symmetric(12, margin_y))
+        .show(ui, add_contents);
+    let color = if is_invalid {
+        palette.error
+    } else if has_focus {
+        palette.input_focus
+    } else {
+        return;
+    };
+    ui.painter().rect_stroke(
+        frame.response.rect,
+        corner_radius,
+        Stroke::new(1.6_f32, color),
+        StrokeKind::Inside,
+    );
+}
+
+/// Side of the square button that shows or hides a password.
+const EYE_BUTTON_SIZE: f32 = 24.0;
+
 /// Draw a sleek vector eye / eye-slash icon for the password visibility toggle.
 fn paint_eye_button(ui: &mut egui::Ui, visible: bool, palette: &WdPalette) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(EYE_BUTTON_SIZE), Sense::click());
     if resp.hovered() {
         ui.painter()
             .rect_filled(rect, CornerRadius::same(6), palette.secondary_hover);
@@ -2065,7 +2121,35 @@ fn paint_eye_button(ui: &mut egui::Ui, visible: bool, palette: &WdPalette) -> eg
     resp
 }
 
-#[derive(Clone, Copy)]
+/// Adds the clickable area of a custom-painted button. No other button in the same view may have
+/// the same `name`.
+///
+/// The keyboard focus belongs to a widget id. egui's automatic ids count the widgets, so when a
+/// scan changes the view, the focus would go to whichever button is now in the same place, such as
+/// Done, which closes the app. An id made from the name belongs to one button.
+///
+/// A disabled button keeps the focus it already has, though pressing it does nothing. egui takes
+/// the focus from a widget that cannot have it, so pressing Enter on Refresh, which is disabled
+/// during the scan, would make the next Tab start over from the first button.
+fn button_area(
+    ui: &mut egui::Ui,
+    name: impl std::hash::Hash,
+    size: Vec2,
+    enabled: bool,
+) -> (Rect, egui::Response) {
+    let id = egui::Id::new("wd_unlocker_button").with(name);
+    let sense = if enabled {
+        Sense::click()
+    } else if ui.memory(|m| m.has_focus(id)) {
+        Sense::focusable_noninteractive()
+    } else {
+        Sense::hover()
+    };
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    (rect, ui.interact(rect, id, sense))
+}
+
+#[derive(Clone, Copy, Hash)]
 enum HeaderAction {
     About,
     Refresh,
@@ -2079,12 +2163,7 @@ fn paint_header_button(
     enabled: bool,
     palette: &WdPalette,
 ) -> egui::Response {
-    let sense = if enabled {
-        Sense::click()
-    } else {
-        Sense::hover()
-    };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), sense);
+    let (rect, resp) = button_area(ui, action, Vec2::splat(28.0), enabled);
     let painter = ui.painter();
     let c = rect.center();
 
@@ -2488,12 +2567,8 @@ fn filled_action_button(
     pressed_fill: Color32,
     palette: &WdPalette,
 ) -> egui::Response {
-    let sense = if enabled {
-        Sense::click()
-    } else {
-        Sense::hover()
-    };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 40.0), sense);
+    // A password panel's button can have the same label as the secondary one that opens the panel.
+    let (rect, resp) = button_area(ui, ("filled", label), Vec2::new(width, 40.0), enabled);
     let fill = if !enabled {
         palette.wd_blue_disabled
     } else if resp.is_pointer_button_down_on() {
@@ -2734,12 +2809,7 @@ fn secondary_button(
     width: f32,
     palette: &WdPalette,
 ) -> egui::Response {
-    let sense = if enabled {
-        Sense::click()
-    } else {
-        Sense::hover()
-    };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 40.0), sense);
+    let (rect, resp) = button_area(ui, ("secondary", label), Vec2::new(width, 40.0), enabled);
     let fill = if enabled && resp.hovered() {
         palette.secondary_hover
     } else {
@@ -2875,7 +2945,8 @@ impl eframe::App for WdUnlockerApp {
                     header_rect.min,
                     Pos2::new(header_rect.right() - 148.0, header_rect.bottom()),
                 );
-                let drag_resp = ui.interact(drag_rect, ui.id().with("titlebar_drag"), Sense::drag());
+                // `Sense::drag()` would also make it a Tab stop, where no key does anything.
+                let drag_resp = ui.interact(drag_rect, ui.id().with("titlebar_drag"), Sense::DRAG);
                 if drag_resp.drag_started_by(egui::PointerButton::Primary) {
                     ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                 }
@@ -3317,25 +3388,13 @@ impl eframe::App for WdUnlockerApp {
                         body_ui.add_space(4.0);
                         let new_pw_id = egui::Id::new(NEW_PW_INPUT_ID_KEY);
                         let new_pw_focus = ctx.memory(|m| m.has_focus(new_pw_id));
-                        egui::Frame::NONE
-                            .fill(palette.input_bg)
-                            .stroke(Stroke::new(
-                                if new_pw_focus { 1.6_f32 } else { 1.0_f32 },
-                                if new_pw_focus {
-                                    palette.input_focus
-                                } else {
-                                    palette.input_border
-                                },
-                            ))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(egui::Margin::symmetric(12, 6))
-                            .show(body_ui, |ui| {
+                        text_field_frame(body_ui, new_pw_focus, false, 6, &palette, |ui| {
                                 let row_w = ui.available_width();
                                 ui.allocate_ui_with_layout(
                                     Vec2::new(row_w, 24.0),
                                     egui::Layout::left_to_right(egui::Align::Center),
                                     |ui| {
-                                        let edit_w = (ui.available_width() - 34.0).max(120.0);
+                                        let edit_w = ui.available_width() - EYE_BUTTON_SIZE - ui.spacing().item_spacing.x;
                                         let resp = ui.add(
                                             self.new_password.field(new_pw_id)
                                                 .reveal(self.show_new_password)
@@ -3406,32 +3465,13 @@ impl eframe::App for WdUnlockerApp {
                         body_ui.add_space(4.0);
                         let confirm_id = egui::Id::new(CONFIRM_PW_INPUT_ID_KEY);
                         let confirm_focus = ctx.memory(|m| m.has_focus(confirm_id));
-                        let confirm_border = if passwords_mismatch {
-                            palette.error
-                        } else if confirm_focus {
-                            palette.input_focus
-                        } else {
-                            palette.input_border
-                        };
-                        egui::Frame::NONE
-                            .fill(palette.input_bg)
-                            .stroke(Stroke::new(
-                                if confirm_focus || passwords_mismatch {
-                                    1.6_f32
-                                } else {
-                                    1.0_f32
-                                },
-                                confirm_border,
-                            ))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(egui::Margin::symmetric(12, 6))
-                            .show(body_ui, |ui| {
+                        text_field_frame(body_ui, confirm_focus, passwords_mismatch, 6, &palette, |ui| {
                                 let row_w = ui.available_width();
                                 ui.allocate_ui_with_layout(
                                     Vec2::new(row_w, 24.0),
                                     egui::Layout::left_to_right(egui::Align::Center),
                                     |ui| {
-                                        let edit_w = (ui.available_width() - 4.0).max(120.0);
+                                        let edit_w = ui.available_width();
                                         let resp = ui.add(
                                             self.confirm_password.field(confirm_id)
                                                 .reveal(self.show_new_password)
@@ -3491,32 +3531,13 @@ impl eframe::App for WdUnlockerApp {
                         body_ui.add_space(4.0);
                         let hint_id = egui::Id::new(HINT_INPUT_ID_KEY);
                         let hint_focus = ctx.memory(|m| m.has_focus(hint_id));
-                        let hint_border = if hint_invalid {
-                            palette.error
-                        } else if hint_focus {
-                            palette.input_focus
-                        } else {
-                            palette.input_border
-                        };
-                        egui::Frame::NONE
-                            .fill(palette.input_bg)
-                            .stroke(Stroke::new(
-                                if hint_focus || hint_invalid {
-                                    1.6_f32
-                                } else {
-                                    1.0_f32
-                                },
-                                hint_border,
-                            ))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(egui::Margin::symmetric(12, 6))
-                            .show(body_ui, |ui| {
+                        text_field_frame(body_ui, hint_focus, hint_invalid, 6, &palette, |ui| {
                                 let row_w = ui.available_width();
                                 ui.allocate_ui_with_layout(
                                     Vec2::new(row_w, 24.0),
                                     egui::Layout::left_to_right(egui::Align::Center),
                                     |ui| {
-                                        let edit_w = (ui.available_width() - 4.0).max(120.0);
+                                        let edit_w = ui.available_width();
                                         let resp = ui.add(
                                             egui::TextEdit::singleline(&mut self.hint_input)
                                                 .id(hint_id)
@@ -3608,25 +3629,13 @@ impl eframe::App for WdUnlockerApp {
                         body_ui.add_space(2.0);
                         let cur_pw_id = egui::Id::new(CURRENT_PW_INPUT_ID_KEY);
                         let cur_pw_focus = ctx.memory(|m| m.has_focus(cur_pw_id));
-                        egui::Frame::NONE
-                            .fill(palette.input_bg)
-                            .stroke(Stroke::new(
-                                if cur_pw_focus { 1.6_f32 } else { 1.0_f32 },
-                                if cur_pw_focus {
-                                    palette.input_focus
-                                } else {
-                                    palette.input_border
-                                },
-                            ))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(egui::Margin::symmetric(12, 4))
-                            .show(body_ui, |ui| {
+                        text_field_frame(body_ui, cur_pw_focus, false, 4, &palette, |ui| {
                                 let row_w = ui.available_width();
                                 ui.allocate_ui_with_layout(
                                     Vec2::new(row_w, 24.0),
                                     egui::Layout::left_to_right(egui::Align::Center),
                                     |ui| {
-                                        let edit_w = (ui.available_width() - 32.0).max(120.0);
+                                        let edit_w = ui.available_width() - EYE_BUTTON_SIZE - ui.spacing().item_spacing.x;
                                         let resp = ui.add(
                                             self.current_password.field(cur_pw_id)
                                                 .reveal(self.show_new_password)
@@ -3683,25 +3692,13 @@ impl eframe::App for WdUnlockerApp {
                         body_ui.add_space(2.0);
                         let new_pw_id = egui::Id::new(NEW_PW_INPUT_ID_KEY);
                         let new_pw_focus = ctx.memory(|m| m.has_focus(new_pw_id));
-                        egui::Frame::NONE
-                            .fill(palette.input_bg)
-                            .stroke(Stroke::new(
-                                if new_pw_focus { 1.6_f32 } else { 1.0_f32 },
-                                if new_pw_focus {
-                                    palette.input_focus
-                                } else {
-                                    palette.input_border
-                                },
-                            ))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(egui::Margin::symmetric(12, 4))
-                            .show(body_ui, |ui| {
+                        text_field_frame(body_ui, new_pw_focus, false, 4, &palette, |ui| {
                                 let row_w = ui.available_width();
                                 ui.allocate_ui_with_layout(
                                     Vec2::new(row_w, 24.0),
                                     egui::Layout::left_to_right(egui::Align::Center),
                                     |ui| {
-                                        let edit_w = (ui.available_width() - 4.0).max(120.0);
+                                        let edit_w = ui.available_width();
                                         let resp = ui.add(
                                             self.new_password.field(new_pw_id)
                                                 .reveal(self.show_new_password)
@@ -3755,32 +3752,13 @@ impl eframe::App for WdUnlockerApp {
                         body_ui.add_space(2.0);
                         let confirm_id = egui::Id::new(CONFIRM_PW_INPUT_ID_KEY);
                         let confirm_focus = ctx.memory(|m| m.has_focus(confirm_id));
-                        let confirm_border = if passwords_mismatch {
-                            palette.error
-                        } else if confirm_focus {
-                            palette.input_focus
-                        } else {
-                            palette.input_border
-                        };
-                        egui::Frame::NONE
-                            .fill(palette.input_bg)
-                            .stroke(Stroke::new(
-                                if confirm_focus || passwords_mismatch {
-                                    1.6_f32
-                                } else {
-                                    1.0_f32
-                                },
-                                confirm_border,
-                            ))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(egui::Margin::symmetric(12, 4))
-                            .show(body_ui, |ui| {
+                        text_field_frame(body_ui, confirm_focus, passwords_mismatch, 4, &palette, |ui| {
                                 let row_w = ui.available_width();
                                 ui.allocate_ui_with_layout(
                                     Vec2::new(row_w, 24.0),
                                     egui::Layout::left_to_right(egui::Align::Center),
                                     |ui| {
-                                        let edit_w = (ui.available_width() - 4.0).max(120.0);
+                                        let edit_w = ui.available_width();
                                         let resp = ui.add(
                                             self.confirm_password.field(confirm_id)
                                                 .reveal(self.show_new_password)
@@ -3847,32 +3825,13 @@ impl eframe::App for WdUnlockerApp {
                         body_ui.add_space(2.0);
                         let hint_id = egui::Id::new(HINT_INPUT_ID_KEY);
                         let hint_focus = ctx.memory(|m| m.has_focus(hint_id));
-                        let hint_border = if hint_invalid {
-                            palette.error
-                        } else if hint_focus {
-                            palette.input_focus
-                        } else {
-                            palette.input_border
-                        };
-                        egui::Frame::NONE
-                            .fill(palette.input_bg)
-                            .stroke(Stroke::new(
-                                if hint_focus || hint_invalid {
-                                    1.6_f32
-                                } else {
-                                    1.0_f32
-                                },
-                                hint_border,
-                            ))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(egui::Margin::symmetric(12, 4))
-                            .show(body_ui, |ui| {
+                        text_field_frame(body_ui, hint_focus, hint_invalid, 4, &palette, |ui| {
                                 let row_w = ui.available_width();
                                 ui.allocate_ui_with_layout(
                                     Vec2::new(row_w, 24.0),
                                     egui::Layout::left_to_right(egui::Align::Center),
                                     |ui| {
-                                        let edit_w = (ui.available_width() - 4.0).max(120.0);
+                                        let edit_w = ui.available_width();
                                         let resp = ui.add(
                                             egui::TextEdit::singleline(&mut self.hint_input)
                                                 .id(hint_id)
@@ -3977,25 +3936,13 @@ impl eframe::App for WdUnlockerApp {
                         body_ui.add_space(4.0);
                         let cur_pw_id = egui::Id::new(CURRENT_PW_INPUT_ID_KEY);
                         let cur_pw_focus = ctx.memory(|m| m.has_focus(cur_pw_id));
-                        egui::Frame::NONE
-                            .fill(palette.input_bg)
-                            .stroke(Stroke::new(
-                                if cur_pw_focus { 1.6_f32 } else { 1.0_f32 },
-                                if cur_pw_focus {
-                                    palette.input_focus
-                                } else {
-                                    palette.input_border
-                                },
-                            ))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(egui::Margin::symmetric(12, 6))
-                            .show(body_ui, |ui| {
+                        text_field_frame(body_ui, cur_pw_focus, false, 6, &palette, |ui| {
                                 let row_w = ui.available_width();
                                 ui.allocate_ui_with_layout(
                                     Vec2::new(row_w, 24.0),
                                     egui::Layout::left_to_right(egui::Align::Center),
                                     |ui| {
-                                        let edit_w = (ui.available_width() - 32.0).max(120.0);
+                                        let edit_w = ui.available_width() - EYE_BUTTON_SIZE - ui.spacing().item_spacing.x;
                                         let resp = ui.add(
                                             self.current_password.field(cur_pw_id)
                                                 .reveal(self.show_new_password)
@@ -4122,27 +4069,13 @@ impl eframe::App for WdUnlockerApp {
 
                         let input_id = egui::Id::new(PW_INPUT_ID_KEY);
                         let has_focus = ctx.memory(|m| m.has_focus(input_id));
-                        let border_color = if has_focus {
-                            palette.input_focus
-                        } else {
-                            palette.input_border
-                        };
-
-                        egui::Frame::NONE
-                            .fill(palette.input_bg)
-                            .stroke(Stroke::new(
-                                if has_focus { 1.6_f32 } else { 1.0_f32 },
-                                border_color,
-                            ))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(egui::Margin::symmetric(12, 7))
-                            .show(body_ui, |ui| {
+                        text_field_frame(body_ui, has_focus, false, 7, &palette, |ui| {
                                 let row_w = ui.available_width();
                                 ui.allocate_ui_with_layout(
                                     Vec2::new(row_w, 26.0),
                                     egui::Layout::left_to_right(egui::Align::Center),
                                     |ui| {
-                                        let edit_w = (ui.available_width() - 34.0).max(120.0);
+                                        let edit_w = ui.available_width() - EYE_BUTTON_SIZE - ui.spacing().item_spacing.x;
                                         let edit = self.password.field(input_id)
                                             .reveal(self.show_password)
                                             .font(regular_font(14.0))
