@@ -22,8 +22,9 @@ Build the release binaries and write to dist/ (at the repository root):
 
 <version> is the release version without the leading "v" (for example 0.4.0).
 It must equal the [workspace.package] version in Cargo.toml, and CHANGELOG.md
-must have a non-empty "## [<version>]" section. The script then smoke-checks
-the tarball exactly as users receive it and exits non-zero on any problem.
+must have a non-empty "## [<version>]" section as its newest release. The script
+then smoke-checks the tarball exactly as users receive it and exits non-zero on
+any problem.
 
 dist/ must not exist yet; remove it first (rm -rf dist).
 EOF
@@ -110,6 +111,13 @@ release_notes="$(awk -v heading="## [${VERSION}]" '
         *) die "Could not read CHANGELOG.md (awk exit status $status)." ;;
     esac
 }
+
+# A release PR that adds a new section but forgets to bump Cargo.toml would
+# otherwise be checked against the previous release's section, and pass.
+newest_heading="$(awk '/^## / && !/^## \[Unreleased\]/ { print; exit }' CHANGELOG.md)"
+if [[ "$newest_heading" != "## [${VERSION}]"* ]]; then
+    die "The newest release in CHANGELOG.md is '${newest_heading}', not '## [${VERSION}]'. Does the version in Cargo.toml need a bump?"
+fi
 
 # --- Build -------------------------------------------------------------------
 
