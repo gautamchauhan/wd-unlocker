@@ -2618,7 +2618,7 @@ impl eframe::App for WdUnlockerApp {
                         .layout(egui::Layout::left_to_right(egui::Align::Center)),
                 );
 
-                // App logo (the project's own shield-and-padlock icon)
+                // App logo (the project's own open-padlock icon)
                 let (logo_rect, _) =
                     header_ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
                 header_ui.painter().image(

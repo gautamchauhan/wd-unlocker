@@ -20,7 +20,7 @@ const DIALOG_WIDTH: f32 = 340.0;
 /// Matches the main window's rounded corners.
 const WINDOW_CORNER_RADIUS: CornerRadius = CornerRadius::same(14);
 
-/// Uploads the app's shield-and-padlock icon as a texture, for the header and this dialog.
+/// Uploads the app's open-padlock icon as a texture, for the header and this dialog.
 pub(super) fn load_app_logo(ctx: &egui::Context) -> egui::TextureHandle {
     let icon = super::build_app_icon();
     let size = [icon.width as usize, icon.height as usize];
