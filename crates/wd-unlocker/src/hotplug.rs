@@ -376,6 +376,7 @@ mod tests {
             assert_eq!(retries.next_delay(), Some(RETRY_DELAYS[0]));
             retries = retries.after_start();
             starts += 1;
+            assert!(starts <= MAX_RETRY_STARTS);
         }
         assert_eq!(starts, MAX_RETRY_STARTS);
         assert_eq!(retries.after_start().next_delay(), None);
