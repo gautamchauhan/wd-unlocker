@@ -10,15 +10,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - **App icon:** a new flat icon, an open padlock whose body is a drive, replaces the closed padlock on a glossy shield. Sizes from 16 to 32 px use a simplified version. The SVG sources and `scripts/render-icons.sh` are now in the repository.
 - **Project name in docs and scripts:** the README, `CONTRIBUTING.md`, `RELEASING.md`, `SECURITY.md`, the issue forms, and the `install.sh` / `uninstall.sh` banners and messages now call the project **Disk Unlocker for Western Digital**, matching the app, instead of "WD Unlocker". The README no longer describes the window as a "Western Digital hardware UI", and the Applications menu entry's description now matches the About dialog ("Unlock Western Digital hardware-encrypted drives without root access"). `wd-unlocker` stays as the repository, package, command, and file name, so signed releases keep verifying against `gautamchauhan/wd-unlocker`.
-- **Password hint form:** a hint with an invisible or control character is now refused with a message that says so, instead of "Invalid character".
+- **Password hints:** a new hint with an invisible character is now refused, in the GUI and by `set-password --hint` and `change-password --hint`, as control and text-direction characters already were. The GUI now says "Invisible or control character" instead of "Invalid character".
 
 ### Fixed
-- **Different drive under the same name:** if another drive takes the same device name (such as `/dev/sda`) while a password form is open, the form now closes, and the password is not sent to the new drive. Unplugging and reconnecting the same drive also closes the form. The CLI commands that ask for a password now check this too before they send it.
+- **Different drive under the same name:** if another drive takes the same device name (such as `/dev/sda`) while you enter a password, the typed password is now cleared, an open password panel closes, and the password is not sent to the new drive. Unplugging and reconnecting the same drive does the same. The CLI commands that ask for a password now also check this before they send it.
 - **Drive scanned too early:** a drive that was scanned before the system had finished setting it up is now scanned again automatically, so the setup note or a missing volume no longer stays until you click **Refresh**. This includes a drive connected just before the app is started.
 - **Keyboard focus:** buttons now show a visible focus ring when reached with the keyboard, in both the light and dark themes. Tab no longer stops at the title bar, where nothing was highlighted, and the focus stays on **Refresh** and the other scan buttons while they scan.
 - **Text fields:** they now line up with the drive card and the buttons, and nothing moves when a field gets the focus.
 - **Open in Files:** a drive that is already mounted is now found if another mount path on the system is not valid UTF-8, or if its own path contains a space other than the usual one, such as a no-break space.
-- **Narrow layouts:** volume names that have no room are left out of the volume summary row and the **Open in Files** button instead of overflowing.
+- **Narrow layouts:** volume names that have no room are left out of the volume summary row instead of overflowing, and out of the **Open in Files** button instead of cutting off the rest of its label.
 - **`--preview` errors:** the error for a missing `--preview` state now lists every state, including `about`.
 
 ### Security
