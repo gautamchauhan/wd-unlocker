@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -16,6 +16,19 @@ pub struct DetectedDrive {
     pub usb_vid: Option<String>,
     pub usb_pid: Option<String>,
     pub has_partitions: bool,
+    /// Identity of this attachment of the drive, which tells it apart from another drive (or a
+    /// later attachment of the same one) that gets the same `/dev/sdX` name: the kernel's
+    /// `diskseq`, or the USB device number on kernels without it (before 5.15). Internal, so
+    /// never serialized.
+    #[serde(skip)]
+    pub attach_id: Option<String>,
+}
+
+impl DetectedDrive {
+    /// Whether `other` is this same drive, not unplugged in between.
+    pub fn is_same_attachment(&self, other: &DetectedDrive) -> bool {
+        self.block_name == other.block_name && self.attach_id == other.attach_id
+    }
 }
 
 fn read_trimmed(path: &Path) -> Option<String> {
@@ -55,22 +68,25 @@ fn find_sg_device(device_dir: &Path) -> Option<String> {
     names.into_iter().next().map(|sg| format!("/dev/{sg}"))
 }
 
-fn find_usb_metadata(device_dir: &Path) -> (Option<String>, Option<String>, Option<String>) {
-    let Ok(canon) = fs::canonicalize(device_dir) else {
-        return (None, None, None);
-    };
-    let mut cur = canon.as_path();
-    while let Some(parent) = cur.parent() {
-        let vid_path = parent.join("idVendor");
-        if vid_path.exists() {
-            let vid = read_trimmed(&vid_path);
-            let pid = read_trimmed(&parent.join("idProduct"));
-            let serial = read_trimmed(&parent.join("serial")).filter(|s| !s.is_empty());
-            return (vid, pid, serial);
-        }
-        cur = parent;
+/// The sysfs directory of the USB device that `device_dir` (a SCSI device) belongs to.
+fn find_usb_device_dir(device_dir: &Path) -> Option<PathBuf> {
+    let canon = fs::canonicalize(device_dir).ok()?;
+    canon
+        .ancestors()
+        .skip(1)
+        .find(|dir| dir.join("idVendor").exists())
+        .map(Path::to_path_buf)
+}
+
+fn read_attach_id(block_dir: &Path, usb_dir: Option<&Path>) -> Option<String> {
+    if let Some(diskseq) = read_trimmed(&block_dir.join("diskseq")) {
+        return Some(diskseq);
     }
-    (None, None, None)
+    // The kernel numbers the devices on a bus round-robin, so a reattached drive gets a new one.
+    let usb_dir = usb_dir?;
+    let busnum = read_trimmed(&usb_dir.join("busnum"))?;
+    let devnum = read_trimmed(&usb_dir.join("devnum"))?;
+    Some(format!("usb-{busnum}-{devnum}"))
 }
 
 fn model_is_supported(model: &str) -> bool {
@@ -122,7 +138,12 @@ pub fn detect_wd_drives_in(sys_root: &Path) -> Vec<DetectedDrive> {
         }
 
         let sg_device = find_sg_device(&device_dir);
-        let (usb_vid, usb_pid, serial) = find_usb_metadata(&device_dir);
+        let usb_dir = find_usb_device_dir(&device_dir);
+        let usb_attr = |attr: &str| read_trimmed(&usb_dir.as_ref()?.join(attr));
+        let usb_vid = usb_attr("idVendor");
+        let usb_pid = usb_attr("idProduct");
+        let serial = usb_attr("serial").filter(|s| !s.is_empty());
+        let attach_id = read_attach_id(&block_dir, usb_dir.as_deref());
         let has_partitions = has_readable_partition_table(&block_dir, &name);
 
         drives.push(DetectedDrive {
@@ -135,6 +156,7 @@ pub fn detect_wd_drives_in(sys_root: &Path) -> Vec<DetectedDrive> {
             usb_vid,
             usb_pid,
             has_partitions,
+            attach_id,
         });
     }
 
@@ -147,10 +169,22 @@ pub fn detect_wd_drives_in(sys_root: &Path) -> Vec<DetectedDrive> {
     drives
 }
 
+/// Whether `drive` is still attached as it was when it was detected: the same drive, not
+/// unplugged since, behind the same block device and `/dev/sg*` node. Only reads sysfs.
+pub fn is_still_attached(drive: &DetectedDrive) -> bool {
+    is_still_attached_in(Path::new("/sys"), drive)
+}
+
+pub fn is_still_attached_in(sys_root: &Path, drive: &DetectedDrive) -> bool {
+    detect_wd_drives_in(sys_root)
+        .iter()
+        .any(|now| now.is_same_attachment(drive) && now.sg_device == drive.sg_device)
+}
+
 /// Identity of the currently attached WD drives, for detecting hotplug changes cheaply
-/// without probing them: per drive, its block name, the kernel's `diskseq` (unique per
-/// attach, so a quick unplug/replug under the same `sdX` name is still noticed), whether its
-/// `/dev/sg*` node exists yet, and whether partitions are visible.
+/// without probing them: per drive, its block name, its [`DetectedDrive::attach_id`] (so a
+/// quick unplug/replug under the same `sdX` name is still noticed), whether its `/dev/sg*`
+/// node exists yet, and whether partitions are visible.
 pub type DriveFingerprint = Vec<(String, Option<String>, Option<String>, bool)>;
 
 pub fn wd_drive_fingerprint() -> DriveFingerprint {
@@ -161,15 +195,9 @@ pub fn wd_drive_fingerprint_in(sys_root: &Path) -> DriveFingerprint {
     let mut fingerprint: DriveFingerprint = detect_wd_drives_in(sys_root)
         .into_iter()
         .map(|drive| {
-            let diskseq = read_trimmed(
-                &sys_root
-                    .join("block")
-                    .join(&drive.block_name)
-                    .join("diskseq"),
-            );
             (
                 drive.block_name,
-                diskseq,
+                drive.attach_id,
                 drive.sg_device,
                 drive.has_partitions,
             )
@@ -369,6 +397,93 @@ mod tests {
         // Removal empties it again.
         fs::remove_dir_all(sys.join("block/sdb")).unwrap();
         assert!(wd_drive_fingerprint_in(&sys).is_empty());
+
+        fs::remove_dir_all(&sys).unwrap();
+    }
+
+    /// A WD disk `sdb` (`/dev/sg1`) below a USB device, as in the real sysfs layout.
+    fn create_mock_usb_block(sys_root: &Path, busnum: &str, devnum: &str) {
+        let usb_dir = sys_root.join("devices/usb2/2-5");
+        let scsi_dir = usb_dir.join("2-5:1.0/host6/target6:0:0/6:0:0:0");
+        fs::create_dir_all(scsi_dir.join("scsi_generic/sg1")).unwrap();
+        fs::write(usb_dir.join("idVendor"), "1058\n").unwrap();
+        fs::write(usb_dir.join("idProduct"), "25e2\n").unwrap();
+        fs::write(usb_dir.join("busnum"), format!("{busnum}\n")).unwrap();
+        fs::write(usb_dir.join("devnum"), format!("{devnum}\n")).unwrap();
+        fs::write(scsi_dir.join("vendor"), "WD      \n").unwrap();
+        fs::write(scsi_dir.join("model"), "My Passport 25E2\n").unwrap();
+        fs::write(scsi_dir.join("type"), "0\n").unwrap();
+        let block_dir = sys_root.join("block/sdb");
+        fs::create_dir_all(&block_dir).unwrap();
+        fs::write(block_dir.join("size"), "3906963456\n").unwrap();
+        std::os::unix::fs::symlink(&scsi_dir, block_dir.join("device")).unwrap();
+    }
+
+    #[test]
+    fn attach_id_is_the_diskseq_or_else_the_usb_device_number() {
+        let sys = make_temp_sysfs("attach_id");
+        create_mock_usb_block(&sys, "2", "5");
+        let attach_id = || detect_wd_drives_in(&sys)[0].attach_id.clone();
+
+        // Kernels before 5.15 have no diskseq.
+        assert_eq!(attach_id().as_deref(), Some("usb-2-5"));
+        assert_eq!(wd_drive_fingerprint_in(&sys)[0].1, attach_id());
+
+        // The USB device number changes when the drive is unplugged and plugged in again.
+        fs::write(sys.join("devices/usb2/2-5/devnum"), "6\n").unwrap();
+        assert_eq!(attach_id().as_deref(), Some("usb-2-6"));
+
+        fs::write(sys.join("block/sdb/diskseq"), "7\n").unwrap();
+        assert_eq!(attach_id().as_deref(), Some("7"));
+        assert_eq!(wd_drive_fingerprint_in(&sys)[0].1, attach_id());
+
+        fs::remove_dir_all(&sys).unwrap();
+    }
+
+    #[test]
+    fn is_still_attached_notices_a_removed_replaced_or_remapped_drive() {
+        let sys = make_temp_sysfs("still_attached");
+        create_mock_usb_block(&sys, "2", "5");
+        let old_kernel_drive = detect_wd_drives_in(&sys).remove(0);
+        assert!(is_still_attached_in(&sys, &old_kernel_drive));
+        fs::write(sys.join("devices/usb2/2-5/devnum"), "6\n").unwrap();
+        assert!(!is_still_attached_in(&sys, &old_kernel_drive));
+
+        fs::write(sys.join("block/sdb/diskseq"), "7\n").unwrap();
+        let drive = detect_wd_drives_in(&sys).remove(0);
+        assert!(is_still_attached_in(&sys, &drive));
+
+        // Partitions appearing (e.g. after an unlock) do not make it another drive.
+        fs::create_dir_all(sys.join("block/sdb/sdb1")).unwrap();
+        assert!(is_still_attached_in(&sys, &drive));
+
+        // Another drive under the same names.
+        fs::write(sys.join("block/sdb/diskseq"), "8\n").unwrap();
+        assert!(!is_still_attached_in(&sys, &drive));
+        fs::write(sys.join("block/sdb/diskseq"), "7\n").unwrap();
+
+        // The /dev/sg* node scanned earlier no longer belongs to this drive.
+        let sg_dir = sys.join("block/sdb/device/scsi_generic");
+        fs::rename(sg_dir.join("sg1"), sg_dir.join("sg2")).unwrap();
+        assert!(!is_still_attached_in(&sys, &drive));
+        fs::rename(sg_dir.join("sg2"), sg_dir.join("sg1")).unwrap();
+        assert!(is_still_attached_in(&sys, &drive));
+
+        fs::remove_dir_all(sys.join("block/sdb")).unwrap();
+        assert!(!is_still_attached_in(&sys, &drive));
+
+        fs::remove_dir_all(&sys).unwrap();
+    }
+
+    #[test]
+    fn attach_id_is_not_serialized() {
+        let sys = make_temp_sysfs("attach_id_json");
+        create_mock_usb_block(&sys, "2", "5");
+        let drive = detect_wd_drives_in(&sys).remove(0);
+        assert!(drive.attach_id.is_some());
+        let json = serde_json::to_value(&drive).unwrap();
+        assert_eq!(json["block_name"], "sdb");
+        assert!(json.get("attach_id").is_none());
 
         fs::remove_dir_all(&sys).unwrap();
     }

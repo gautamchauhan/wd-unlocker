@@ -68,6 +68,49 @@ impl Harness {
     }
 }
 
+/// Delivers a finished scan that found the drives shown now, the first one attached as
+/// `attach_id`.
+fn rescan_with_attach_id(gui: &mut Harness, attach_id: &str) {
+    let mut drives = gui.app.drives.clone();
+    drives[0].drive.attach_id = Some(attach_id.to_string());
+    let msg = super::WorkerMsg::Refreshed {
+        gen: gui.app.op_gen,
+        drives,
+        clear_banner: false,
+        fingerprint: Vec::new(),
+    };
+    gui.app.tx.send(msg).unwrap();
+    gui.frame(vec![]);
+}
+
+#[test]
+fn a_scan_closes_the_password_panel_only_if_another_drive_took_the_device_name() {
+    let mut gui = Harness::new(PreviewMode::ChangePassword);
+    gui.app.drives[0].drive.attach_id = Some("7".to_string());
+
+    rescan_with_attach_id(&mut gui, "7");
+    assert_eq!(gui.app.active_panel, super::ActivePanel::ChangePassword);
+    assert!(!gui.app.current_password.is_empty());
+
+    rescan_with_attach_id(&mut gui, "8");
+    assert_eq!(gui.app.active_panel, super::ActivePanel::Main);
+    assert!(gui.app.current_password.is_empty());
+    assert!(gui.app.new_password.is_empty());
+    assert!(gui.app.confirm_password.is_empty());
+}
+
+#[test]
+fn a_scan_clears_the_typed_password_only_if_another_drive_took_the_device_name() {
+    let mut gui = Harness::new(PreviewMode::LockedFilled);
+    gui.app.drives[0].drive.attach_id = Some("7".to_string());
+
+    rescan_with_attach_id(&mut gui, "7");
+    assert!(!gui.app.password.is_empty());
+
+    rescan_with_attach_id(&mut gui, "8");
+    assert!(gui.app.password.is_empty());
+}
+
 #[test]
 fn gui_password_fields_leave_no_secret_fragments_in_freed_memory() {
     let _armed = arm_scanner();
