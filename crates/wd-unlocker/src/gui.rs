@@ -2121,7 +2121,35 @@ fn paint_eye_button(ui: &mut egui::Ui, visible: bool, palette: &WdPalette) -> eg
     resp
 }
 
-#[derive(Clone, Copy)]
+/// Adds the clickable area of a custom-painted button. No other button in the same view may have
+/// the same `name`.
+///
+/// The keyboard focus belongs to a widget id. egui's automatic ids count the widgets, so when a
+/// scan changes the view, the focus would go to whichever button is now in the same place, such as
+/// Done, which closes the app. An id made from the name belongs to one button.
+///
+/// A disabled button keeps the focus it already has, though pressing it does nothing. egui takes
+/// the focus from a widget that cannot have it, so pressing Enter on Refresh, which is disabled
+/// during the scan, would make the next Tab start over from the first button.
+fn button_area(
+    ui: &mut egui::Ui,
+    name: impl std::hash::Hash,
+    size: Vec2,
+    enabled: bool,
+) -> (Rect, egui::Response) {
+    let id = egui::Id::new("wd_unlocker_button").with(name);
+    let sense = if enabled {
+        Sense::click()
+    } else if ui.memory(|m| m.has_focus(id)) {
+        Sense::focusable_noninteractive()
+    } else {
+        Sense::hover()
+    };
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    (rect, ui.interact(rect, id, sense))
+}
+
+#[derive(Clone, Copy, Hash)]
 enum HeaderAction {
     About,
     Refresh,
@@ -2135,12 +2163,7 @@ fn paint_header_button(
     enabled: bool,
     palette: &WdPalette,
 ) -> egui::Response {
-    let sense = if enabled {
-        Sense::click()
-    } else {
-        Sense::hover()
-    };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), sense);
+    let (rect, resp) = button_area(ui, action, Vec2::splat(28.0), enabled);
     let painter = ui.painter();
     let c = rect.center();
 
@@ -2544,12 +2567,8 @@ fn filled_action_button(
     pressed_fill: Color32,
     palette: &WdPalette,
 ) -> egui::Response {
-    let sense = if enabled {
-        Sense::click()
-    } else {
-        Sense::hover()
-    };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 40.0), sense);
+    // A password panel's button can have the same label as the secondary one that opens the panel.
+    let (rect, resp) = button_area(ui, ("filled", label), Vec2::new(width, 40.0), enabled);
     let fill = if !enabled {
         palette.wd_blue_disabled
     } else if resp.is_pointer_button_down_on() {
@@ -2790,12 +2809,7 @@ fn secondary_button(
     width: f32,
     palette: &WdPalette,
 ) -> egui::Response {
-    let sense = if enabled {
-        Sense::click()
-    } else {
-        Sense::hover()
-    };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 40.0), sense);
+    let (rect, resp) = button_area(ui, ("secondary", label), Vec2::new(width, 40.0), enabled);
     let fill = if enabled && resp.hovered() {
         palette.secondary_hover
     } else {
@@ -2931,7 +2945,8 @@ impl eframe::App for WdUnlockerApp {
                     header_rect.min,
                     Pos2::new(header_rect.right() - 148.0, header_rect.bottom()),
                 );
-                let drag_resp = ui.interact(drag_rect, ui.id().with("titlebar_drag"), Sense::drag());
+                // `Sense::drag()` would also make it a Tab stop, where no key does anything.
+                let drag_resp = ui.interact(drag_rect, ui.id().with("titlebar_drag"), Sense::DRAG);
                 if drag_resp.drag_started_by(egui::PointerButton::Primary) {
                     ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                 }

@@ -33,6 +33,7 @@ struct Harness {
 }
 
 mod fields;
+mod focus;
 mod retries;
 
 impl Harness {
