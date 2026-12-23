@@ -1,0 +1,7 @@
+<!-- App icon, 32 px and smaller: drawn on a 16-unit grid without fine detail. Render with scripts/render-icons.sh. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+<defs><linearGradient id="t" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2a93ec"/><stop offset="1" stop-color="#005ba6"/></linearGradient></defs>
+<rect width="16" height="16" rx="3.6" fill="url(#t)"/>
+<path d="M5.5 8V5a2.5 2.5 0 0 1 5 0" fill="none" stroke="#fff" stroke-width="1.4"/>
+<rect x="3" y="7" width="10" height="6" rx="1.4" fill="#fff"/>
+<rect x="7" y="9" width="2" height="2" rx=".5" fill="#0b66b2"/></svg>

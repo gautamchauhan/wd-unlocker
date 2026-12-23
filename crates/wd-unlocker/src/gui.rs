@@ -2,14 +2,16 @@ use std::fs::{self, File};
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Pos2, Rect,
     RichText, Sense, Stroke, StrokeKind, Vec2,
 };
-use wd_core::detect::{detect_wd_drives, wd_drive_fingerprint, DetectedDrive, DriveFingerprint};
+use wd_core::detect::{
+    detect_wd_drives, is_still_attached, wd_drive_fingerprint, DetectedDrive, DriveFingerprint,
+};
 use wd_core::format_size;
 use wd_core::ipc::{
     change_drive_password, disable_drive_password, probe_drive, set_drive_password, unlock_drive,
@@ -28,8 +30,10 @@ use crate::single_instance::{self, InstanceAcquire, SingleInstanceGuard};
 use crate::theme;
 use crate::udisks::{self, VolumeInfo};
 use crate::VERSION;
+use focus_ring::paint_focus_ring;
 
 mod about;
+mod focus_ring;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviewMode {
@@ -89,6 +93,9 @@ const CURRENT_PW_INPUT_ID_KEY: &str = "wd_unlocker_current_password_input";
 const NEW_PW_INPUT_ID_KEY: &str = "wd_unlocker_new_password_input";
 const CONFIRM_PW_INPUT_ID_KEY: &str = "wd_unlocker_confirm_password_input";
 const HINT_INPUT_ID_KEY: &str = "wd_unlocker_hint_input";
+
+/// Shown next to the title of a hint field whose text [`hint_has_unsafe_chars`].
+const UNSAFE_HINT_MESSAGE: &str = "Invisible or control character";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum ActivePanel {
@@ -163,6 +170,20 @@ impl DriveEntry {
             _ => None,
         }
     }
+
+    /// Whether this may only be the state of a drive scanned right after it was attached: it
+    /// could not be probed (yet), or it is unlocked but has no volume (yet). A missing helper
+    /// or capability is left out, as only an install fixes those.
+    fn may_not_be_ready(&self) -> bool {
+        let probe_may_succeed_later = matches!(
+            &self.probe,
+            DriveProbeState::SysfsFallback {
+                setup_issue: None | Some(SetupIssue::OpenDenied),
+                ..
+            }
+        );
+        probe_may_succeed_later || (self.is_unlocked() && self.volume.is_none())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,6 +232,9 @@ struct WdPalette {
     input_bg: Color32,
     input_border: Color32,
     input_focus: Color32,
+    /// Keyboard focus ring of buttons in the window body, legible against the window and next
+    /// to the blue and red button fills. (Header buttons use `header_fg`.)
+    focus_ring: Color32,
     wd_blue: Color32,
     wd_blue_hover: Color32,
     wd_blue_disabled: Color32,
@@ -249,6 +273,7 @@ impl WdPalette {
                 input_bg: Color32::from_rgb(10, 15, 22),
                 input_border: Color32::from_rgb(44, 60, 86),
                 input_focus: Color32::from_rgb(46, 144, 240),
+                focus_ring: Color32::from_rgb(240, 245, 252),
                 wd_blue: Color32::from_rgb(0, 106, 184),
                 wd_blue_hover: Color32::from_rgb(16, 126, 212),
                 wd_blue_disabled: Color32::from_rgb(22, 36, 54),
@@ -284,6 +309,7 @@ impl WdPalette {
                 input_bg: Color32::from_rgb(252, 253, 255),
                 input_border: Color32::from_rgb(190, 204, 222),
                 input_focus: Color32::from_rgb(0, 103, 179),
+                focus_ring: Color32::from_rgb(0, 8, 20),
                 wd_blue: Color32::from_rgb(0, 96, 172),
                 wd_blue_hover: Color32::from_rgb(0, 114, 202),
                 wd_blue_disabled: Color32::from_rgb(218, 228, 240),
@@ -348,6 +374,24 @@ enum WorkerMsg {
     },
 }
 
+/// The drives found by a scan, and their fingerprint from when it started.
+type ScanResult = (Vec<DriveEntry>, DriveFingerprint);
+
+/// Lets one thread at a time talk to a drive through the helper: a retry scan does not set
+/// `busy`, so an operation can start while it is probing. Only worker threads may wait for it.
+#[derive(Clone, Default)]
+struct HelperLock(Arc<Mutex<()>>);
+
+impl HelperLock {
+    /// `call` must not use the lock itself, nor wait for anything but the helper, which
+    /// `wd_core::ipc` stops if it takes too long.
+    fn run<T>(&self, call: impl FnOnce() -> T) -> T {
+        // The lock guards no data, so a thread that panicked while holding it broke nothing.
+        let _guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        call()
+    }
+}
+
 struct WdUnlockerApp {
     drives: Vec<DriveEntry>,
     selected_idx: usize,
@@ -370,6 +414,8 @@ struct WdUnlockerApp {
     busy_label: String,
     post_unlock_polls: Vec<Instant>,
     op_gen: u64,
+    /// `wd_core::detect::is_still_attached`, except in tests, which have no real drive.
+    is_still_attached: fn(&DetectedDrive) -> bool,
     tx: Sender<WorkerMsg>,
     rx: Receiver<WorkerMsg>,
     _instance_guard: Option<SingleInstanceGuard>,
@@ -383,6 +429,15 @@ struct WdUnlockerApp {
     hotplug_pending: Option<DriveFingerprint>,
     /// Drive fingerprint taken at the start of the last completed scan.
     scanned_fingerprint: Option<DriveFingerprint>,
+    /// The extra scans still to make for a drive that was not ready, and when to make the next
+    /// one if its delay has started (see `hotplug::decide_retry`).
+    retries: hotplug::Retries,
+    retry_due: Option<Instant>,
+    /// The `gen` of the retry whose scan is running (see `start_retry_scan`).
+    running_retry: Option<u64>,
+    helper: HelperLock,
+    /// `scan_drives`, except in tests, which must not touch real drives.
+    scan: Arc<dyn Fn() -> ScanResult + Send + Sync>,
 }
 
 impl Drop for WdUnlockerApp {
@@ -520,6 +575,7 @@ fn build_preview_drives(mode: PreviewMode) -> Vec<DriveEntry> {
         usb_vid: Some("1058".to_string()),
         usb_pid: Some("25e2".to_string()),
         has_partitions: unlocked,
+        attach_id: None,
     };
 
     let (status, hint, volume) = match mode {
@@ -580,6 +636,7 @@ fn build_preview_drives(mode: PreviewMode) -> Vec<DriveEntry> {
                 usb_vid: Some("1058".to_string()),
                 usb_pid: Some("25ee".to_string()),
                 has_partitions: false,
+                attach_id: None,
             },
             probe: DriveProbeState::Hardware(ProbeResult {
                 status: SecurityStatus::Locked,
@@ -591,6 +648,25 @@ fn build_preview_drives(mode: PreviewMode) -> Vec<DriveEntry> {
     }
 
     entries
+}
+
+/// Run a password operation on `drive` unless it was removed or replaced since it was scanned.
+/// The hotplug watcher only polls, so a password can be submitted before it notices that
+/// another drive now has the same `/dev/sg*` node.
+fn if_still_attached<T>(
+    is_still_attached: fn(&DetectedDrive) -> bool,
+    drive: &DetectedDrive,
+    op: impl FnOnce() -> Result<T, HelperError>,
+) -> Result<T, HelperError> {
+    if is_still_attached(drive) {
+        op()
+    } else {
+        Err(HelperError {
+            kind: ErrorKind::DeviceNotFound,
+            message: "The drive was disconnected or replaced, so the password was not sent."
+                .to_string(),
+        })
+    }
 }
 
 fn save_screenshot_png(path: &Path, image: &egui::ColorImage) -> Result<(), String> {
@@ -616,6 +692,71 @@ fn save_screenshot_png(path: &Path, image: &egui::ColorImage) -> Result<(), Stri
         .write_image_data(&rgba)
         .map_err(|e| format!("png data: {e}"))?;
     Ok(())
+}
+
+fn probe_state(helper: &HelperLock, drive: &DetectedDrive) -> DriveProbeState {
+    match drive.sg_device.as_deref() {
+        Some(sg) => match helper.run(|| probe_drive(sg)) {
+            Ok(res) => DriveProbeState::Hardware(res),
+            Err(err) => {
+                let setup_issue = match err.kind {
+                    ErrorKind::HelperNotFound => Some(SetupIssue::HelperNotFound),
+                    ErrorKind::PermissionDeniedOpen => Some(SetupIssue::OpenDenied),
+                    ErrorKind::PermissionDeniedRawIo => Some(SetupIssue::RawIoDenied),
+                    _ => None,
+                };
+                DriveProbeState::SysfsFallback {
+                    likely_unlocked: drive.has_partitions,
+                    setup_issue,
+                }
+            }
+        },
+        None => DriveProbeState::NoSgDevice,
+    }
+}
+
+/// Find the attached WD drives, probe them, and look up their volumes.
+fn scan_drives(helper: &HelperLock) -> ScanResult {
+    // Taken before detection so any change after this point is still rescanned.
+    let fingerprint = wd_drive_fingerprint();
+    let detected = detect_wd_drives();
+    let mut entries: Vec<DriveEntry> = detected
+        .into_iter()
+        .map(|drive| {
+            let probe = probe_state(helper, &drive);
+            let is_hw_unlocked = matches!(
+                &probe,
+                DriveProbeState::Hardware(p)
+                    if matches!(p.status, SecurityStatus::Unlocked | SecurityStatus::NoLock)
+            );
+            let volume = if drive.has_partitions || is_hw_unlocked {
+                udisks::query_primary_volume(&drive.block_name)
+            } else {
+                None
+            };
+            DriveEntry {
+                drive,
+                probe,
+                volume,
+            }
+        })
+        .collect();
+
+    entries.sort_by(|a, b| {
+        let rank = |e: &DriveEntry| {
+            if e.is_locked() {
+                0u8
+            } else if e.is_blocked() {
+                1u8
+            } else {
+                2u8
+            }
+        };
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| a.drive.block_name.cmp(&b.drive.block_name))
+    });
+    (entries, fingerprint)
 }
 
 impl WdUnlockerApp {
@@ -710,6 +851,7 @@ impl WdUnlockerApp {
             initial_current_pw.replace_with("current-pass");
         }
 
+        let helper = HelperLock::default();
         let mut app = Self {
             drives: Vec::new(),
             selected_idx: 0,
@@ -732,6 +874,7 @@ impl WdUnlockerApp {
             busy_label: String::new(),
             post_unlock_polls: Vec::new(),
             op_gen: 0,
+            is_still_attached,
             tx,
             rx,
             _instance_guard: guard,
@@ -743,6 +886,14 @@ impl WdUnlockerApp {
             settled_frames: 0,
             hotplug_pending: None,
             scanned_fingerprint: None,
+            retries: hotplug::Retries::default(),
+            retry_due: None,
+            running_retry: None,
+            scan: {
+                let helper = helper.clone();
+                Arc::new(move || scan_drives(&helper))
+            },
+            helper,
         };
 
         if let Some(mode) = opts.preview {
@@ -783,20 +934,25 @@ impl WdUnlockerApp {
         self.active_panel = ActivePanel::Main;
     }
 
+    /// Whether a rescan would disturb the user. A typed password counts too: a rescan sets
+    /// `busy`, which would make the password field read-only (dropping keystrokes) until the
+    /// scan finishes.
+    fn form_in_use(&self) -> bool {
+        self.active_panel != ActivePanel::Main || !self.password.is_empty()
+    }
+
     /// Refresh the drive list after a hotplug change once nothing would be disturbed by it.
     fn apply_pending_hotplug(&mut self, ctx: &egui::Context) {
         let Some(pending) = self.hotplug_pending.as_ref() else {
             return;
         };
-        // A typed password counts as a form in use: a rescan sets `busy`, which would make the
-        // password field read-only (dropping keystrokes) until the scan finishes.
-        let form_in_use = self.active_panel != ActivePanel::Main || !self.password.is_empty();
+        let form_in_use = self.form_in_use();
         let action = hotplug::decide(
             pending,
             self.scanned_fingerprint.as_ref(),
             self.busy,
             form_in_use,
-            self.selected_drive().map(|d| d.drive.block_device.as_str()),
+            self.selected_drive().map(|d| &d.drive),
         );
         match action {
             hotplug::Action::Discard => self.hotplug_pending = None,
@@ -806,6 +962,63 @@ impl WdUnlockerApp {
                 self.start_refresh(ctx, false);
             }
         }
+    }
+
+    /// Decide which retries to make after a completed scan. The delay of the next one starts now.
+    fn plan_retries(
+        &mut self,
+        was_retry: bool,
+        drives: &[DriveEntry],
+        fingerprint: &DriveFingerprint,
+    ) {
+        let unready: Vec<&str> = drives
+            .iter()
+            .filter(|entry| entry.may_not_be_ready())
+            .map(|entry| entry.drive.block_name.as_str())
+            .collect();
+        self.retries = if self.post_unlock_polls.is_empty() {
+            self.retries.after_scan(
+                was_retry,
+                self.scanned_fingerprint.as_ref(),
+                fingerprint,
+                &unready,
+            )
+        } else {
+            // These already scan again a few times.
+            hotplug::Retries::default()
+        };
+        self.retry_due = None;
+    }
+
+    fn run_due_retry(&mut self, ctx: &egui::Context) {
+        if self.running_retry.is_some() {
+            return;
+        }
+        let now = Instant::now();
+        match hotplug::decide_retry(
+            self.retries.next_delay(),
+            self.retry_due,
+            now,
+            self.busy,
+            self.form_in_use(),
+        ) {
+            hotplug::RetryAction::Idle | hotplug::RetryAction::Postpone => self.retry_due = None,
+            hotplug::RetryAction::WaitUntil(due) => {
+                self.retry_due = Some(due);
+                ctx.request_repaint_after(due - now);
+            }
+            hotplug::RetryAction::Scan => self.start_retry_scan(ctx),
+        }
+    }
+
+    /// Scan again in the background. Unlike `start_refresh` this does not set `busy`, so the
+    /// window does not flicker and the password field keeps accepting input. If the user starts
+    /// an operation or a form meanwhile, the result is dropped and the retry is made again.
+    fn start_retry_scan(&mut self, ctx: &egui::Context) {
+        self.retry_due = None;
+        self.retries = self.retries.after_start();
+        self.running_retry = Some(self.op_gen);
+        self.spawn_scan(ctx, false);
     }
 
     fn start_refresh(&mut self, ctx: &egui::Context, clear_banner: bool) {
@@ -818,7 +1031,6 @@ impl WdUnlockerApp {
         }
 
         self.op_gen = self.op_gen.wrapping_add(1);
-        let gen = self.op_gen;
         self.busy = true;
         self.busy_label = "Scanning for WD drives...".to_string();
         if clear_banner {
@@ -826,72 +1038,20 @@ impl WdUnlockerApp {
             self.post_unlock_polls.clear();
             self.hide_form_until_unlocked = false;
         }
+        self.spawn_scan(ctx, clear_banner);
+    }
 
+    /// Scan on a background thread, which reports with `WorkerMsg::Refreshed`.
+    fn spawn_scan(&self, ctx: &egui::Context, clear_banner: bool) {
+        let gen = self.op_gen;
         let tx = self.tx.clone();
         let ctx_clone = ctx.clone();
+        let scan = Arc::clone(&self.scan);
         std::thread::spawn(move || {
-            // Taken before detection so any change after this point is still rescanned.
-            let fingerprint = wd_drive_fingerprint();
-            let detected = detect_wd_drives();
-            let mut entries: Vec<DriveEntry> = detected
-                .into_iter()
-                .map(|drive| {
-                    let probe = match drive.sg_device.as_deref() {
-                        Some(sg) => match probe_drive(sg) {
-                            Ok(res) => DriveProbeState::Hardware(res),
-                            Err(err) => {
-                                let setup_issue = match err.kind {
-                                    ErrorKind::HelperNotFound => Some(SetupIssue::HelperNotFound),
-                                    ErrorKind::PermissionDeniedOpen => Some(SetupIssue::OpenDenied),
-                                    ErrorKind::PermissionDeniedRawIo => {
-                                        Some(SetupIssue::RawIoDenied)
-                                    }
-                                    _ => None,
-                                };
-                                DriveProbeState::SysfsFallback {
-                                    likely_unlocked: drive.has_partitions,
-                                    setup_issue,
-                                }
-                            }
-                        },
-                        None => DriveProbeState::NoSgDevice,
-                    };
-                    let is_hw_unlocked = matches!(
-                        &probe,
-                        DriveProbeState::Hardware(p)
-                            if matches!(p.status, SecurityStatus::Unlocked | SecurityStatus::NoLock)
-                    );
-                    let volume = if drive.has_partitions || is_hw_unlocked {
-                        udisks::query_primary_volume(&drive.block_name)
-                    } else {
-                        None
-                    };
-                    DriveEntry {
-                        drive,
-                        probe,
-                        volume,
-                    }
-                })
-                .collect();
-
-            entries.sort_by(|a, b| {
-                let rank = |e: &DriveEntry| {
-                    if e.is_locked() {
-                        0u8
-                    } else if e.is_blocked() {
-                        1u8
-                    } else {
-                        2u8
-                    }
-                };
-                rank(a)
-                    .cmp(&rank(b))
-                    .then_with(|| a.drive.block_name.cmp(&b.drive.block_name))
-            });
-
+            let (drives, fingerprint) = scan();
             let _ = tx.send(WorkerMsg::Refreshed {
                 gen,
-                drives: entries,
+                drives,
                 clear_banner,
                 fingerprint,
             });
@@ -919,7 +1079,8 @@ impl WdUnlockerApp {
             ));
             return;
         };
-        let block_name = entry.drive.block_name.clone();
+        let drive = entry.drive.clone();
+        let is_still_attached = self.is_still_attached;
 
         self.op_gen = self.op_gen.wrapping_add(1);
         let gen = self.op_gen;
@@ -929,17 +1090,21 @@ impl WdUnlockerApp {
         self.status_banner = None;
 
         let password = Zeroizing::new(self.password.as_str().to_string());
+        let helper = self.helper.clone();
         let tx = self.tx.clone();
         let ctx_clone = ctx.clone();
 
         std::thread::spawn(move || {
-            let result = unlock_drive(&sg_device, password);
+            let block_name = &drive.block_name;
+            let result = helper.run(|| {
+                if_still_attached(is_still_attached, &drive, || {
+                    unlock_drive(&sg_device, password)
+                })
+            });
             let rescan_warning = match &result {
-                Ok(UnlockOutcome::Unlocked) => udisks::rescan_after_unlock(&block_name).err(),
-                Ok(UnlockOutcome::AlreadyUnlocked)
-                    if !udisks::has_sysfs_partitions(&block_name) =>
-                {
-                    udisks::rescan_after_unlock(&block_name).err()
+                Ok(UnlockOutcome::Unlocked) => udisks::rescan_after_unlock(block_name).err(),
+                Ok(UnlockOutcome::AlreadyUnlocked) if !udisks::has_sysfs_partitions(block_name) => {
+                    udisks::rescan_after_unlock(block_name).err()
                 }
                 _ => None,
             };
@@ -992,6 +1157,8 @@ impl WdUnlockerApp {
             ));
             return;
         };
+        let drive = entry.drive.clone();
+        let is_still_attached = self.is_still_attached;
 
         self.op_gen = self.op_gen.wrapping_add(1);
         let gen = self.op_gen;
@@ -1001,10 +1168,15 @@ impl WdUnlockerApp {
         self.status_banner = None;
 
         let new_password = Zeroizing::new(self.new_password.as_str().to_string());
+        let helper = self.helper.clone();
         let tx = self.tx.clone();
         let ctx_clone = ctx.clone();
         std::thread::spawn(move || {
-            let result = set_drive_password(&sg_device, new_password, normalized_hint);
+            let result = helper.run(|| {
+                if_still_attached(is_still_attached, &drive, || {
+                    set_drive_password(&sg_device, new_password, normalized_hint)
+                })
+            });
             let _ = tx.send(WorkerMsg::SetPasswordFinished { gen, result });
             ctx_clone.request_repaint();
         });
@@ -1065,6 +1237,8 @@ impl WdUnlockerApp {
             ));
             return;
         };
+        let drive = entry.drive.clone();
+        let is_still_attached = self.is_still_attached;
 
         self.op_gen = self.op_gen.wrapping_add(1);
         let gen = self.op_gen;
@@ -1075,11 +1249,15 @@ impl WdUnlockerApp {
 
         let current_password = Zeroizing::new(self.current_password.as_str().to_string());
         let new_password = Zeroizing::new(self.new_password.as_str().to_string());
+        let helper = self.helper.clone();
         let tx = self.tx.clone();
         let ctx_clone = ctx.clone();
         std::thread::spawn(move || {
-            let result =
-                change_drive_password(&sg_device, current_password, new_password, hint_update);
+            let result = helper.run(|| {
+                if_still_attached(is_still_attached, &drive, || {
+                    change_drive_password(&sg_device, current_password, new_password, hint_update)
+                })
+            });
             let _ = tx.send(WorkerMsg::ChangePasswordFinished { gen, result });
             ctx_clone.request_repaint();
         });
@@ -1114,6 +1292,8 @@ impl WdUnlockerApp {
             ));
             return;
         };
+        let drive = entry.drive.clone();
+        let is_still_attached = self.is_still_attached;
 
         self.op_gen = self.op_gen.wrapping_add(1);
         let gen = self.op_gen;
@@ -1123,10 +1303,15 @@ impl WdUnlockerApp {
         self.status_banner = None;
 
         let current_password = Zeroizing::new(self.current_password.as_str().to_string());
+        let helper = self.helper.clone();
         let tx = self.tx.clone();
         let ctx_clone = ctx.clone();
         std::thread::spawn(move || {
-            let result = disable_drive_password(&sg_device, current_password);
+            let result = helper.run(|| {
+                if_still_attached(is_still_attached, &drive, || {
+                    disable_drive_password(&sg_device, current_password)
+                })
+            });
             let _ = tx.send(WorkerMsg::DisablePasswordFinished { gen, result });
             ctx_clone.request_repaint();
         });
@@ -1210,21 +1395,33 @@ impl WdUnlockerApp {
                     clear_banner,
                     fingerprint,
                 } => {
+                    let was_retry = self.running_retry == Some(gen);
+                    if was_retry {
+                        self.running_retry = None;
+                    }
                     if gen != self.op_gen {
                         continue;
                     }
+                    if was_retry && self.form_in_use() {
+                        // The user started typing during the scan: leave the form alone.
+                        continue;
+                    }
+                    // A retry leaves the focus alone if the password field was already there.
+                    let focus_password =
+                        !was_retry || !self.selected_drive().is_some_and(DriveEntry::is_locked);
+                    self.plan_retries(was_retry, &drives, &fingerprint);
                     self.scanned_fingerprint = Some(fingerprint);
                     self.busy = false;
                     self.busy_label.clear();
 
-                    let prev_block = self.selected_drive().map(|d| d.drive.block_device.clone());
+                    let prev_drive = self.selected_drive().map(|d| d.drive.clone());
                     self.drives = drives;
 
-                    if let Some(ref prev) = prev_block {
+                    if let Some(ref prev) = prev_drive {
                         if let Some(pos) = self
                             .drives
                             .iter()
-                            .position(|d| d.drive.block_device == *prev)
+                            .position(|d| d.drive.block_device == prev.block_device)
                         {
                             self.selected_idx = pos;
                         } else {
@@ -1259,7 +1456,7 @@ impl WdUnlockerApp {
                             self.hide_form_until_unlocked = false;
                         }
                         Some((_, _, true, _)) => {
-                            if !self.hide_form_until_unlocked {
+                            if !self.hide_form_until_unlocked && focus_password {
                                 self.focus_password_next_frame = true;
                             }
                         }
@@ -1273,8 +1470,11 @@ impl WdUnlockerApp {
                         }
                     }
 
-                    let new_block = self.selected_drive().map(|d| d.drive.block_device.clone());
-                    let target_changed = prev_block != new_block;
+                    let target_changed = match (&prev_drive, self.selected_drive()) {
+                        (Some(prev), Some(now)) => !prev.is_same_attachment(&now.drive),
+                        (None, None) => false,
+                        _ => true,
+                    };
                     if target_changed {
                         self.clear_password();
                         self.close_panel(ctx);
@@ -1351,6 +1551,10 @@ impl WdUnlockerApp {
                                             .to_string(),
                                         true,
                                     )
+                                }
+                                ErrorKind::DeviceNotFound => {
+                                    self.clear_password();
+                                    (err.message, true)
                                 }
                                 ErrorKind::PermissionDeniedOpen => (
                                     "Permission denied on /dev/sg*. Run ./install.sh once."
@@ -1821,19 +2025,16 @@ fn paint_button_icon(painter: &egui::Painter, center: Pos2, icon: ButtonIcon, co
 }
 
 /// Draw a sleek vector eye / eye-slash icon for the password visibility toggle.
-fn paint_eye_button(
-    ui: &mut egui::Ui,
-    visible: bool,
-    color: Color32,
-    hover_bg: Color32,
-) -> egui::Response {
+fn paint_eye_button(ui: &mut egui::Ui, visible: bool, palette: &WdPalette) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
     if resp.hovered() {
         ui.painter()
-            .rect_filled(rect, CornerRadius::same(6), hover_bg);
+            .rect_filled(rect, CornerRadius::same(6), palette.secondary_hover);
     }
+    paint_focus_ring(ui, &resp, 6, palette.focus_ring);
     let painter = ui.painter();
     let c = rect.center();
+    let color = palette.text_secondary;
     let stroke = Stroke::new(1.5_f32, color);
 
     let rx = 7.2_f32;
@@ -1894,6 +2095,7 @@ fn paint_header_button(
         };
         painter.rect_filled(rect, CornerRadius::same(7), hover_fill);
     }
+    paint_focus_ring(ui, &resp, 7, palette.header_fg);
 
     let fg = if !enabled {
         Color32::from_rgba_unmultiplied(
@@ -2185,7 +2387,8 @@ fn volume_status_font() -> FontId {
 }
 
 /// Widest the volume name in the Unlocked card's summary row may be so the FS chip (if any)
-/// and `state_txt` that follow it, each `gap` apart, stay inside `available_width`.
+/// and `state_txt` that follow it, each `gap` apart, stay inside `available_width`. Negative if
+/// there is no room for a name.
 fn volume_summary_name_width(
     ctx: &egui::Context,
     available_width: f32,
@@ -2200,6 +2403,47 @@ fn volume_summary_name_width(
     }
     // 1px of slack for rounding in the laid-out widgets.
     available_width - trailing_w - 1.0
+}
+
+/// Volume `name`, FS chip and `state_txt` of the Unlocked card's summary row. A long name is
+/// elided, with a full-text tooltip, instead of pushing the rest past the card edge, and left
+/// out if there is no room for any of it. Returns the response of the last widget.
+fn volume_summary_row(
+    ui: &mut egui::Ui,
+    name: &str,
+    name_font: FontId,
+    fs_chip: Option<&str>,
+    state_txt: &str,
+    palette: &WdPalette,
+) -> egui::Response {
+    let name_max_w = volume_summary_name_width(
+        ui.ctx(),
+        ui.available_width(),
+        ui.spacing().item_spacing.x,
+        fs_chip,
+        state_txt,
+    );
+    let (shown_name, name_elided) =
+        elide_text_to_width(ui.ctx(), name, name_font.clone(), name_max_w);
+    // An empty label would still take up a gap.
+    if !shown_name.is_empty() {
+        let name_resp = ui.label(
+            RichText::new(shown_name)
+                .font(name_font)
+                .color(palette.text_primary),
+        );
+        if name_elided {
+            name_resp.on_hover_text(name);
+        }
+    }
+    if let Some(fs) = fs_chip {
+        draw_mono_chip(ui, fs, palette);
+    }
+    ui.label(
+        RichText::new(state_txt)
+            .font(volume_status_font())
+            .color(palette.text_muted),
+    )
 }
 
 /// Sleek surface card with a crisp 3px vertical semantic accent bar on the left edge.
@@ -2261,6 +2505,7 @@ fn filled_action_button(
     };
 
     ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
+    paint_focus_ring(ui, &resp, 8, palette.focus_ring);
 
     if enabled {
         // Subtle 1px top highlight inside active filled button
@@ -2362,38 +2607,47 @@ fn text_width(ctx: &egui::Context, text: &str, font: FontId) -> f32 {
 }
 
 /// Shorten `text` with a trailing `…` so it fits within `max_width` when laid out in `font`.
-/// Returns the text to display and whether it was shortened.
+/// Returns the text to display and whether it was shortened. The text to display is empty if
+/// not even a single character fits.
 fn elide_text_to_width(
     ctx: &egui::Context,
     text: &str,
     font: FontId,
     max_width: f32,
 ) -> (String, bool) {
-    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, Color32::WHITE);
-    job.wrap = egui::text::TextWrapping::truncate_at_width(max_width.max(0.0));
+    let max_width = max_width.max(0.0);
+    let mut job =
+        egui::text::LayoutJob::simple_singleline(text.to_owned(), font.clone(), Color32::WHITE);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_width);
     let galley = ctx.fonts(|f| f.layout_job(job));
-    if !galley.elided {
-        return (text.to_owned(), false);
-    }
-    let shown: String = galley
-        .rows
-        .iter()
-        .flat_map(|row| row.glyphs.iter().map(|glyph| glyph.chr))
-        .collect();
-    // A cut right after whitespace reads as "Foo …"; drop the gap before the ellipsis.
-    let shown = match shown.strip_suffix('\u{2026}') {
-        Some(kept) => format!("{}\u{2026}", kept.trim_end()),
-        None => shown,
+    let shown = if galley.elided {
+        let shown: String = galley
+            .rows
+            .iter()
+            .flat_map(|row| row.glyphs.iter().map(|glyph| glyph.chr))
+            .collect();
+        // A cut right after whitespace reads as "Foo …"; drop the gap before the ellipsis.
+        match shown.strip_suffix('\u{2026}') {
+            Some(kept) => format!("{}\u{2026}", kept.trim_end()),
+            None => shown,
+        }
+    } else {
+        text.to_owned()
     };
-    (shown, true)
+    // egui always lays out at least one character, even if it is wider than `max_width`.
+    if shown.chars().count() == 1 && text_width(ctx, &shown, font) > max_width {
+        return (String::new(), true);
+    }
+    (shown, galley.elided)
 }
 
 /// Label for the Unlocked card's `Open … in Files` button of `button_width`, laid out in `font`
 /// (the button's [`action_button_font`]). Elides just the volume label so the surrounding words
-/// stay readable, and returns the full label for a hover tooltip when it did.
+/// stay readable, or leaves it out if there is no room for any of it, and returns the full label
+/// for a hover tooltip when it did.
 ///
 /// The returned label always fits the button, so [`filled_action_button`] never elides it again
-/// and adds a second tooltip. If even `Open … in Files` does not fit, the full label is returned
+/// and adds a second tooltip. If even `Open in Files` does not fit, the full label is returned
 /// without a tooltip and the button elides it (with its own tooltip) instead.
 fn open_in_files_label(
     ctx: &egui::Context,
@@ -2401,22 +2655,34 @@ fn open_in_files_label(
     button_width: f32,
     font: FontId,
 ) -> (String, Option<String>) {
+    let unnamed = "Open in Files".to_string();
     let Some(label) = volume_label else {
-        return ("Open in Files".to_string(), None);
+        return (unnamed, None);
     };
     let full = format!("Open {label} in Files");
     let text_w = action_button_text_width(button_width, true);
+    let fits = |text: &str| !elide_text_to_width(ctx, text, font.clone(), text_w).1;
+    if fits(&full) {
+        return (full, None);
+    }
     let mut label_max_w = text_w - text_width(ctx, "Open  in Files", font.clone()) - 2.0;
     while label_max_w > 0.0 {
-        let (shown, elided) = elide_text_to_width(ctx, label, font.clone(), label_max_w);
+        let (shown, _) = elide_text_to_width(ctx, label, font.clone(), label_max_w);
+        if shown.is_empty() {
+            break;
+        }
         let composed = format!("Open {shown} in Files");
         // Kerning can make the composed label wider than its measured parts.
-        if !elide_text_to_width(ctx, &composed, font.clone(), text_w).1 {
-            return (composed, elided.then_some(full));
+        if fits(&composed) {
+            return (composed, Some(full));
         }
         label_max_w -= 1.0;
     }
-    (full, None)
+    if fits(&unnamed) {
+        (unnamed, Some(full))
+    } else {
+        (full, None)
+    }
 }
 
 fn primary_wd_button(
@@ -2486,6 +2752,7 @@ fn secondary_button(
         Stroke::new(1.0_f32, palette.card_border),
         StrokeKind::Inside,
     );
+    paint_focus_ring(ui, &resp, 8, palette.focus_ring);
     let fg = if enabled {
         palette.text_primary
     } else {
@@ -2516,6 +2783,7 @@ impl eframe::App for WdUnlockerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.process_messages(ctx);
         self.apply_pending_hotplug(ctx);
+        self.run_due_retry(ctx);
 
         let dark_mode = match self.theme_override {
             Some(ThemeOverride::Dark) => true,
@@ -2618,7 +2886,7 @@ impl eframe::App for WdUnlockerApp {
                         .layout(egui::Layout::left_to_right(egui::Align::Center)),
                 );
 
-                // App logo (the project's own shield-and-padlock icon)
+                // App logo (the project's own open-padlock icon)
                 let (logo_rect, _) =
                     header_ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
                 header_ui.painter().image(
@@ -2939,38 +3207,13 @@ impl eframe::App for WdUnlockerApp {
                                                     } else {
                                                         "Ready in Files"
                                                     };
-                                                    // Reserve room for the FS chip and status so a
-                                                    // long label is elided instead of pushing them
-                                                    // past the card edge.
-                                                    let name_max_w = volume_summary_name_width(
-                                                        ui.ctx(),
-                                                        ui.available_width(),
-                                                        ui.spacing().item_spacing.x,
+                                                    volume_summary_row(
+                                                        ui,
+                                                        vol_name,
+                                                        bold_font(12.0),
                                                         fs_chip.as_deref(),
                                                         state_txt,
-                                                    );
-                                                    let (shown_name, name_elided) =
-                                                        elide_text_to_width(
-                                                            ui.ctx(),
-                                                            vol_name,
-                                                            bold_font(12.0),
-                                                            name_max_w,
-                                                        );
-                                                    let name_resp = ui.label(
-                                                        RichText::new(shown_name)
-                                                            .font(bold_font(12.0))
-                                                            .color(palette.text_primary),
-                                                    );
-                                                    if name_elided {
-                                                        name_resp.on_hover_text(vol_name);
-                                                    }
-                                                    if let Some(ref fs) = fs_chip {
-                                                        draw_mono_chip(ui, fs, &palette);
-                                                    }
-                                                    ui.label(
-                                                        RichText::new(state_txt)
-                                                            .font(volume_status_font())
-                                                            .color(palette.text_muted),
+                                                        &palette,
                                                     );
                                                 },
                                             );
@@ -3124,8 +3367,7 @@ impl eframe::App for WdUnlockerApp {
                                         let eye_resp = paint_eye_button(
                                             ui,
                                             self.show_new_password,
-                                            palette.text_secondary,
-                                            palette.secondary_hover,
+                                            &palette,
                                         )
                                         .on_hover_text(if self.show_new_password {
                                             "Hide passwords"
@@ -3225,7 +3467,7 @@ impl eframe::App for WdUnlockerApp {
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         ui.label(
-                                            RichText::new("Invalid character")
+                                            RichText::new(UNSAFE_HINT_MESSAGE)
                                                 .font(bold_font(11.0))
                                                 .color(palette.error),
                                         );
@@ -3416,8 +3658,7 @@ impl eframe::App for WdUnlockerApp {
                                         let eye_resp = paint_eye_button(
                                             ui,
                                             self.show_new_password,
-                                            palette.text_secondary,
-                                            palette.secondary_hover,
+                                            &palette,
                                         )
                                         .on_hover_text(if self.show_new_password {
                                             "Hide passwords"
@@ -3582,7 +3823,7 @@ impl eframe::App for WdUnlockerApp {
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         ui.label(
-                                            RichText::new("Invalid character")
+                                            RichText::new(UNSAFE_HINT_MESSAGE)
                                                 .font(bold_font(11.0))
                                                 .color(palette.error),
                                         );
@@ -3781,8 +4022,7 @@ impl eframe::App for WdUnlockerApp {
                                         let eye_resp = paint_eye_button(
                                             ui,
                                             self.show_new_password,
-                                            palette.text_secondary,
-                                            palette.secondary_hover,
+                                            &palette,
                                         )
                                         .on_hover_text(if self.show_new_password {
                                             "Hide password"
@@ -3928,8 +4168,7 @@ impl eframe::App for WdUnlockerApp {
                                         let eye_resp = paint_eye_button(
                                             ui,
                                             self.show_password,
-                                            palette.text_secondary,
-                                            palette.secondary_hover,
+                                            &palette,
                                         )
                                         .on_hover_text(if self.show_password {
                                             "Hide password"
@@ -4553,7 +4792,7 @@ mod tests {
     use super::*;
 
     /// WCAG 2.1 contrast ratio between two opaque colors.
-    fn contrast_ratio(a: Color32, b: Color32) -> f32 {
+    pub(super) fn contrast_ratio(a: Color32, b: Color32) -> f32 {
         fn luminance(c: Color32) -> f32 {
             let channel = |v: u8| {
                 let v = f32::from(v) / 255.0;
@@ -4579,7 +4818,7 @@ mod tests {
     /// Composite a translucent color over an opaque base the way egui renders it: `Color32`
     /// stores channels premultiplied (in linear space, by `from_rgba_unmultiplied`), and the
     /// glow renderer blends them in gamma space, giving `stored + base * (1 - alpha)`.
-    fn composite_over(top: Color32, base: Color32) -> Color32 {
+    pub(super) fn composite_over(top: Color32, base: Color32) -> Color32 {
         let alpha = f32::from(top.a()) / 255.0;
         let mix = |t: u8, u: u8| {
             (f32::from(t) + f32::from(u) * (1.0 - alpha))
@@ -4739,9 +4978,31 @@ mod tests {
                 let (shown, elided) =
                     elide_text_to_width(ctx, "My Passport", font.clone(), max_width);
                 assert!(elided, "{max_width}: {shown:?}");
-                assert!(
-                    shown.is_empty() || shown == "\u{2026}",
-                    "{max_width}: {shown:?}"
+                assert!(shown.is_empty(), "{max_width}: {shown:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn elide_text_to_width_never_exceeds_a_tiny_width() {
+        in_frame(|ctx| {
+            let font = FontId::proportional(12.0);
+            for text in ["W", "WW", "My Passport"] {
+                let full_width = text_width(ctx, text, font.clone());
+                let mut max_width = 0.0;
+                while max_width < full_width {
+                    let (shown, _) = elide_text_to_width(ctx, text, font.clone(), max_width);
+                    let shown_width = text_width(ctx, &shown, font.clone());
+                    // egui itself lets text that just about fits exceed the width by a pixel.
+                    assert!(
+                        shown_width <= max_width + 1.0,
+                        "{text:?} at {max_width}: {shown:?} is {shown_width} wide"
+                    );
+                    max_width += 0.5;
+                }
+                assert_eq!(
+                    elide_text_to_width(ctx, text, font.clone(), full_width),
+                    (text.to_string(), false)
                 );
             }
         });
@@ -4778,7 +5039,8 @@ mod tests {
             let mut max_width = 0.0;
             while max_width < full_width {
                 let (shown, elided) = elide_text_to_width(ctx, label, font.clone(), max_width);
-                if elided {
+                // Empty if not even the ellipsis fits.
+                if elided && !shown.is_empty() {
                     let kept = shown
                         .strip_suffix('\u{2026}')
                         .expect("ends with an ellipsis");
@@ -4842,6 +5104,30 @@ mod tests {
         });
     }
 
+    #[test]
+    fn open_in_files_label_omits_the_volume_label_when_there_is_no_room_for_it() {
+        in_frame(|ctx| {
+            let font = test_button_font();
+            let padding_w = 100.0 - action_button_text_width(100.0, true);
+            let unnamed_w = padding_w + text_width(ctx, "Open in Files", font.clone());
+            for label in ["W", "My Passport"] {
+                let full = format!("Open {label} in Files");
+                // Room for `Open in Files` and nothing else.
+                assert_eq!(
+                    open_in_files_label(ctx, Some(label), unnamed_w + 1.0, font.clone()),
+                    ("Open in Files".to_string(), Some(full.clone()))
+                );
+                // From there on, the label never leaves a gap where the name would be.
+                let mut open_w = unnamed_w + 1.0;
+                while open_w <= padding_w + text_width(ctx, &full, font.clone()) + 1.0 {
+                    let (shown, _) = open_in_files_label(ctx, Some(label), open_w, font.clone());
+                    assert!(!shown.contains("  "), "{label:?} at {open_w}: {shown:?}");
+                    open_w += 0.5;
+                }
+            }
+        });
+    }
+
     /// `filled_action_button` elides labels wider than its text area and adds its own tooltip,
     /// so a composed label that already carries the full-text tooltip must never need that.
     #[test]
@@ -4889,19 +5175,7 @@ mod tests {
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
         );
         ui.spacing_mut().item_spacing.x = 6.0;
-        let name_w = volume_summary_name_width(
-            ctx,
-            ui.available_width(),
-            ui.spacing().item_spacing.x,
-            fs_chip,
-            state_txt,
-        );
-        let (shown, _) = elide_text_to_width(ctx, name, name_font.clone(), name_w);
-        ui.label(RichText::new(shown).font(name_font));
-        if let Some(fs) = fs_chip {
-            draw_mono_chip(&mut ui, fs, &palette);
-        }
-        let status = ui.label(RichText::new(state_txt).font(volume_status_font()));
+        let status = volume_summary_row(&mut ui, name, name_font, fs_chip, state_txt, &palette);
         (row.right(), status.rect.right())
     }
 
@@ -4922,6 +5196,33 @@ mod tests {
                                 "{row_w} {fs_chip:?} {state_txt}: {status_right} > {row_right}"
                             );
                         }
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn volume_summary_row_omits_the_name_before_it_overflows() {
+        in_frame(|ctx| {
+            let mut case = 0;
+            for fs_chip in [Some("NTFS"), None] {
+                // Just the chip and the status, without a name in front of them.
+                let gap = 6.0;
+                let fixed_w = -volume_summary_name_width(ctx, 0.0, gap, fs_chip, "Mounted") - gap;
+                for name in ["W", "My Passport"] {
+                    let mut extra = 0.0;
+                    while extra < 40.0 {
+                        case += 1;
+                        let id = egui::Id::new(("narrow_volume_summary_row", case));
+                        let row_w = fixed_w + extra;
+                        let (row_right, status_right) =
+                            layout_volume_summary_row(ctx, id, row_w, name, fs_chip, "Mounted");
+                        assert!(
+                            status_right <= row_right,
+                            "{name:?} {fs_chip:?} +{extra}: {status_right} > {row_right}"
+                        );
+                        extra += 1.0;
                     }
                 }
             }

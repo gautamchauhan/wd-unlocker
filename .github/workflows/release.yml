@@ -3,9 +3,9 @@ name: Release
 # Pushing a v* tag on a commit on main builds and packages a release, then
 # waits for approval in the protected `release` environment before attesting
 # and publishing it as a GitHub Release. Pull requests that change this
-# workflow, the packaging script, Cargo.toml, or Cargo.lock (such as release
-# PRs that bump the version) run the build job only, as a dry run that never
-# attests or publishes anything.
+# workflow, a script in scripts/, Cargo.toml, Cargo.lock, or CHANGELOG.md (such
+# as release PRs) run the build job only, as a dry run that never attests or
+# publishes anything.
 on:
   push:
     tags:
@@ -13,9 +13,10 @@ on:
   pull_request:
     paths:
       - .github/workflows/release.yml
-      - scripts/package-release.sh
+      - scripts/*.sh
       - Cargo.toml
       - Cargo.lock
+      - CHANGELOG.md
 
 permissions:
   contents: read

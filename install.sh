@@ -95,6 +95,24 @@ is_elf_binary() {
     [ "$magic" = "7f454c46" ]
 }
 
+elf_arch() {
+    # Print the ELF class, byte order, and machine of "$1" as raw header bytes.
+    LC_ALL=C od -An -v -tx1 -N20 -- "$1" 2>/dev/null | tr -d '[:space:]' \
+        | sed -n 's/^.\{8\}\(.\{4\}\).\{24\}\(.\{4\}\)$/\1\2/p'
+}
+
+elf_arch_name() {
+    case "$1" in
+        02013e00) echo "x86_64" ;;
+        01010300) echo "i386" ;;
+        0201b700) echo "aarch64" ;;
+        01012800) echo "arm" ;;
+        0201f300) echo "riscv64" ;;
+        "") echo "an unknown architecture (truncated ELF header)" ;;
+        *) echo "an unknown architecture (ELF header $1)" ;;
+    esac
+}
+
 validate_binary() {
     local target="$1"
     local kind="$2"
@@ -107,6 +125,23 @@ validate_binary() {
     fi
     if ! is_elf_binary "$target"; then
         echo "Error: ${kind} binary is not a valid Linux ELF executable: '$target'." >&2
+        exit 1
+    fi
+    # Compare with the bash running this script, which is native to this system.
+    local host_arch target_arch
+    host_arch="$(elf_arch "/proc/$$/exe")" || host_arch=""
+    target_arch="$(elf_arch "$target")"
+    if [ -z "$host_arch" ]; then
+        echo "Error: Could not determine this system's architecture from /proc/$$/exe." >&2
+        exit 1
+    fi
+    if [ "$target_arch" != "$host_arch" ]; then
+        echo "Error: ${kind} binary is for $(elf_arch_name "$target_arch"), but this system is $(elf_arch_name "$host_arch"): '$target'." >&2
+        if [ "$kind" = "Prebuilt" ]; then
+            echo "Run ./install.sh from a source checkout to build it for this system." >&2
+        else
+            echo "Check CARGO_BUILD_TARGET and 'build.target' in your cargo configuration." >&2
+        fi
         exit 1
     fi
 }

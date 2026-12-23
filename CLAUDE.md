@@ -19,7 +19,7 @@ This file defines the repository workflow, code standards, and security invarian
 
 ## Security Invariants (Non-Negotiable)
 
-1. **Least-privilege helper linkage:** `wd-unlocker-helper` must remain headless with zero GUI, X11, Wayland, OpenGL, GTK, D-Bus, or scripting dependencies (`ldd target/release/wd-unlocker-helper` should link only `libc` / `libgcc_s`).
+1. **Least-privilege helper linkage:** `wd-unlocker-helper` must remain headless with zero GUI, X11, Wayland, OpenGL, GTK, D-Bus, or scripting dependencies (`scripts/check-helper-linkage.sh` checks this; it should link only `libc` / `libgcc_s`).
 2. **Strict `/dev/sg*` validation:** Before issuing `SG_IO`, validate the `/dev/sg<N>` path format, verify sysfs attributes (`vendor == "WD"`, `type == "0"`, USB `idVendor == "1058"`), open with `O_NOFOLLOW | O_CLOEXEC`, and verify via `fstat` that the fd is a character device with major number `21`.
 3. **No arbitrary SCSI pass-through:** `wd-unlocker-helper` only performs typed, hardcoded WD protocol operations. Never accept raw SCSI CDBs over IPC.
 4. **Secret hygiene:** Never pass passwords through command-line arguments, environment variables, shell interpolation, or temp files. Always pass secrets over private `stdin` pipes and wrap secret buffers in `zeroize::Zeroizing`.
@@ -34,8 +34,8 @@ cargo fmt --all -- --check
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo build --release --workspace
-! ldd target/release/wd-unlocker-helper | grep -iE 'x11|wayland|gl|gtk|dbus|python'
-bash -n install.sh uninstall.sh
+scripts/check-helper-linkage.sh
+printf '%s\0' install.sh uninstall.sh scripts/*.sh | xargs -0 -n1 bash -n
 ```
 
 CI runs both `Rust (test, clippy, build)` and `Scripts & hygiene` (including `shellcheck`, udev rule invariant checks, and local-path checks) on every PR and push to `main`.

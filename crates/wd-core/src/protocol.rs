@@ -5,6 +5,8 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
+use crate::text::{has_unsafe_chars, sanitize_for_display};
+
 pub const BLOCK_SIZE: usize = 512;
 pub const STATUS_ALLOC_LEN: usize = 0x30; // 48 bytes
 pub const HSB1_SIGNATURE: [u8; 4] = [0x00, 0x01, 0x44, 0x57];
@@ -240,7 +242,7 @@ pub enum ProtocolError {
     #[error("Password hint is too long (maximum {MAX_HINT_UTF16_UNITS} UTF-16 code units)")]
     HintTooLong,
 
-    #[error("Password hint cannot contain control or text-direction characters")]
+    #[error("Password hint cannot contain control, text-direction, or invisible characters")]
     InvalidHint,
 
     #[error("Drive already has a password lock configured; use change-password or disable-password instead")]
@@ -347,18 +349,7 @@ pub fn parse_hsb1(sector: &[u8; BLOCK_SIZE]) -> Result<Hsb1Info, ProtocolError> 
     } else {
         // Hints written by other tools are not validated: neutralize unsafe characters so
         // they cannot reach a terminal or the GUI as control sequences.
-        Some(
-            hint_trimmed
-                .chars()
-                .map(|c| {
-                    if is_unsafe_hint_char(c) {
-                        '\u{fffd}'
-                    } else {
-                        c
-                    }
-                })
-                .collect(),
-        )
+        Some(sanitize_for_display(hint_trimmed))
     };
 
     Ok(Hsb1Info {
@@ -368,28 +359,11 @@ pub fn parse_hsb1(sector: &[u8; BLOCK_SIZE]) -> Result<Hsb1Info, ProtocolError> 
     })
 }
 
-/// Characters a password hint must not contain: control characters and line/paragraph
-/// separators (which can drive a terminal or break the GUI layout) and Unicode
-/// bidirectional formatting characters (which can visually reorder the displayed text).
-fn is_unsafe_hint_char(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c,
-            '\u{061c}'
-                | '\u{200e}'
-                | '\u{200f}'
-                | '\u{2028}'
-                | '\u{2029}'
-                | '\u{202a}'..='\u{202e}'
-                | '\u{2066}'..='\u{2069}'
-        )
-}
-
 /// Whether a hint (after trimming surrounding whitespace, as [`normalize_and_validate_hint`]
 /// does) contains characters that [`normalize_and_validate_hint`] rejects. Lets the GUI flag
 /// them while the user types.
 pub fn hint_has_unsafe_chars(hint: &str) -> bool {
-    hint.trim().chars().any(is_unsafe_hint_char)
+    has_unsafe_chars(hint.trim())
 }
 
 pub fn normalize_and_validate_hint(hint: Option<&str>) -> Result<Option<String>, ProtocolError> {
@@ -1060,6 +1034,9 @@ mod tests {
             "pdi\u{2069}x",
             "line\u{2028}separator",
             "para\u{2029}separator",
+            "zero\u{200b}width",
+            "soft\u{ad}hyphen",
+            "tag\u{e0041}x",
         ] {
             assert!(
                 matches!(
@@ -1105,13 +1082,25 @@ mod tests {
             Some("\u{fffd}hint\u{fffd}")
         );
 
-        // Replacement keeps the UTF-16 length (every replaced character is a single unit).
-        let stored = "x\u{202e}y\u{9b}z\u{2028}w";
+        // Replacement never lengthens the hint in UTF-16, so it still fits when written back.
+        let stored = "x\u{202e}y\u{9b}z\u{2028}w\u{200b}\u{e0041}";
         let parsed = parse_hsb1(&build_valid_hsb1(1000, "WDC.", Some(stored)))
             .unwrap()
             .hint
             .unwrap();
-        assert_eq!(parsed.encode_utf16().count(), stored.encode_utf16().count());
+        assert_eq!(parsed, "x\u{fffd}y\u{fffd}z\u{fffd}w\u{fffd}\u{fffd}");
+        assert!(parsed.encode_utf16().count() <= stored.encode_utf16().count());
+    }
+
+    #[test]
+    fn hint_with_khmer_word_breaks_round_trips() {
+        // Khmer separates words with a zero-width space.
+        let hint =
+            "\u{1786}\u{17d2}\u{1780}\u{17c2}\u{200b}\u{1781}\u{17d2}\u{1789}\u{17bb}\u{17c6}";
+        assert!(!hint_has_unsafe_chars(hint));
+        let salt: Vec<u16> = DEFAULT_SALT.encode_utf16().collect();
+        let sector = encode_hsb1_sector(None, 1000, &salt, Some(hint)).unwrap();
+        assert_eq!(parse_hsb1(&sector).unwrap().hint.as_deref(), Some(hint));
     }
 
     #[test]
