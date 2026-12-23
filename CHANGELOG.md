@@ -13,16 +13,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Password hint form:** a hint with an invisible or control character is now refused with a message that says so, instead of "Invalid character".
 
 ### Fixed
-- **Different drive under the same name:** if another drive takes the same device name (such as `/dev/sda`) while a password form is open, the form now closes, and the password is not sent to the new drive. Unplugging and reconnecting the same drive also closes the form.
-- **Drive scanned too early:** a drive that was scanned before the system had finished setting it up is now scanned again automatically, so the setup note or a missing volume no longer stays until you click **Scan**.
-- **Keyboard focus:** buttons now show a visible focus ring when reached with the keyboard, in both the light and dark themes.
+- **Different drive under the same name:** if another drive takes the same device name (such as `/dev/sda`) while a password form is open, the form now closes, and the password is not sent to the new drive. Unplugging and reconnecting the same drive also closes the form. The CLI commands that ask for a password now check this too before they send it.
+- **Drive scanned too early:** a drive that was scanned before the system had finished setting it up is now scanned again automatically, so the setup note or a missing volume no longer stays until you click **Refresh**. This includes a drive connected just before the app is started.
+- **Keyboard focus:** buttons now show a visible focus ring when reached with the keyboard, in both the light and dark themes. Tab no longer stops at the title bar, where nothing was highlighted, and the focus stays on **Refresh** and the other scan buttons while they scan.
+- **Text fields:** they now line up with the drive card and the buttons, and nothing moves when a field gets the focus.
+- **Open in Files:** a drive that is already mounted is now found if another mount path on the system is not valid UTF-8, or if its own path contains a space other than the usual one, such as a no-break space.
 - **Narrow layouts:** volume names that have no room are left out of the volume summary row and the **Open in Files** button instead of overflowing.
 - **`--preview` errors:** the error for a missing `--preview` state now lists every state, including `about`.
 
 ### Security
-- **Drive-reported text:** control, text-direction, and invisible characters in the drive model, USB serial, volume label, and UDisks2 error messages are now shown as `U+FFFD`, in the GUI, the CLI, and `--json` output, as password hints already were. The set of replaced characters now includes invisible ones. Zero-width spaces in Khmer, Thai, Lao, and Myanmar text, and emoji sequences, are kept.
+- **Drive-reported text:** control, text-direction, and invisible characters in the drive model, USB serial, volume label, and UDisks2 error messages are now shown as `U+FFFD`, in the GUI, the CLI, and `--json` output, as password hints already were. The set of replaced characters now includes all invisible ones. Those that ordinary text needs are kept, such as word breaks in Khmer, Thai, Lao, and Myanmar, and joiners in emoji.
 - **`install.sh` architecture check:** the installer now refuses binaries built for another architecture, before installing them or granting `cap_sys_rawio`.
 - **Release binaries:** they no longer contain paths from the machine that built them, and `scripts/package-release.sh` fails if they do.
+- **Helper dependencies:** CI and release packaging now fail if `wd-unlocker-helper` is built from a crate that is not on a short list in `scripts/check-helper-linkage.sh`. The previous check could not see GUI libraries that are loaded at run time.
 
 ## [0.3.0] - 2026-12-07
 
