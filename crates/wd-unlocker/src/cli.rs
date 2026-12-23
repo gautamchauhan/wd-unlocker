@@ -46,17 +46,19 @@ extern "C" fn restore_echo_signal_handler(sig: libc::c_int) {
 struct TargetDevice {
     sg_device: String,
     block_name: Option<String>,
-    /// Which drive had the `sg_device` name when it was chosen (see `sg_attach_id`).
+    /// Which drive had the `sg_device` name when it was chosen.
     attach_id: Option<String>,
+    /// `sg_attach_id`, except in tests, which have no real drive.
+    read_attach_id: fn(&str) -> Option<String>,
 }
 
 impl TargetDevice {
     fn new(sg_device: String, block_name: Option<String>) -> Self {
-        let attach_id = sg_attach_id(&sg_device);
         Self {
+            attach_id: sg_attach_id(&sg_device),
+            read_attach_id: sg_attach_id,
             sg_device,
             block_name,
-            attach_id,
         }
     }
 
@@ -67,23 +69,17 @@ impl TargetDevice {
         &self,
         op: impl FnOnce(&str) -> Result<T, HelperError>,
     ) -> Result<T, HelperError> {
-        self.send_password_if_attached_as(sg_attach_id(&self.sg_device), op)
-    }
-
-    fn send_password_if_attached_as<T>(
-        &self,
-        attach_id_now: Option<String>,
-        op: impl FnOnce(&str) -> Result<T, HelperError>,
-    ) -> Result<T, HelperError> {
-        if attach_id_now.is_some() && attach_id_now == self.attach_id {
-            return op(&self.sg_device);
-        }
+        let device = &self.sg_device;
+        let message = match &self.attach_id {
+            None => format!("{device} is not a connected USB drive, so the password was not sent."),
+            chosen if (self.read_attach_id)(device) == *chosen => return op(device),
+            Some(_) => format!(
+                "The drive at {device} changed while waiting for the password, so the password was not sent. Check that the right drive is connected and run the command again."
+            ),
+        };
         Err(HelperError {
             kind: ErrorKind::DeviceNotFound,
-            message: format!(
-                "{} was disconnected or replaced, so the password was not sent. Reconnect the drive and run the command again.",
-                self.sg_device
-            ),
+            message,
         })
     }
 }
@@ -1438,29 +1434,36 @@ mod tests {
 
     #[test]
     fn a_password_is_only_sent_while_the_chosen_drive_is_attached() {
-        let send = |chosen: Option<&str>, now: Option<&str>| {
+        let send = |chosen: Option<&str>, read_attach_id: fn(&str) -> Option<String>| {
             let target = TargetDevice {
                 sg_device: "/dev/sg1".to_string(),
                 block_name: None,
                 attach_id: chosen.map(str::to_string),
+                read_attach_id,
             };
             let mut sent_to = None;
-            let result = target.send_password_if_attached_as(now.map(str::to_string), |sg| {
+            let result = target.send_password(|sg| {
                 sent_to = Some(sg.to_string());
                 Ok(())
             });
             (result, sent_to)
         };
+        let same_drive = |sg: &str| (sg == "/dev/sg1").then(|| "7".to_string());
 
-        let (result, sent_to) = send(Some("7"), Some("7"));
+        let (result, sent_to) = send(Some("7"), same_drive);
         assert!(result.is_ok());
         assert_eq!(sent_to.as_deref(), Some("/dev/sg1"));
 
-        // Another drive has the same name, the drive is gone, or it could never be identified.
-        for (chosen, now) in [(Some("7"), Some("8")), (Some("7"), None), (None, None)] {
+        for (chosen, now, reason) in [
+            (Some("6"), same_drive as fn(&str) -> _, "changed while"),
+            (Some("7"), |_| None, "changed while"),
+            (None, |_| None, "not a connected USB drive"),
+            (None, same_drive, "not a connected USB drive"),
+        ] {
             let (result, sent_to) = send(chosen, now);
             let err = result.unwrap_err();
             assert_eq!(err.kind, ErrorKind::DeviceNotFound);
+            assert!(err.message.contains(reason), "{err:?}");
             assert!(err.message.contains("password was not sent"), "{err:?}");
             assert_eq!(sent_to, None);
         }
