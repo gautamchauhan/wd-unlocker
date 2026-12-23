@@ -46,9 +46,7 @@ jobs:
         run: cargo build --release --workspace
 
       - name: Verify wd-unlocker-helper minimal linkage
-        run: |
-          ldd target/release/wd-unlocker-helper
-          ! ldd target/release/wd-unlocker-helper | grep -iE 'x11|wayland|gl|gtk|dbus|python'
+        run: scripts/check-helper-linkage.sh
 
   scripts-and-hygiene:
     name: Scripts & hygiene

@@ -10,7 +10,6 @@
 set -euo pipefail
 
 TARGET_TRIPLE="x86_64-unknown-linux-gnu"
-HELPER_FORBIDDEN_LIBS='x11|wayland|gl|gtk|dbus|python'
 
 usage() {
     cat << 'EOF'
@@ -141,18 +140,8 @@ for bin in wd-unlocker wd-unlocker-helper; do
     fi
 done
 
-check_helper_linkage() {
-    local helper="$1"
-    local deps
-    deps="$(ldd "$helper")" || die "ldd failed for $helper"
-    printf '%s\n' "$deps"
-    if printf '%s\n' "$deps" | grep -iE "$HELPER_FORBIDDEN_LIBS"; then
-        die "wd-unlocker-helper links GUI/D-Bus libraries"
-    fi
-}
-
 echo "Checking wd-unlocker-helper linkage before packaging:"
-check_helper_linkage "$BUILD_DIR/wd-unlocker-helper"
+scripts/check-helper-linkage.sh "$BUILD_DIR/wd-unlocker-helper"
 
 # --- Package -----------------------------------------------------------------
 
@@ -225,7 +214,7 @@ printf '%s\n' "$release_notes" > "$DIST_DIR/release-notes.md"
     ./wd-unlocker --help >/dev/null
     reported="$(./wd-unlocker --version)"
     test "$reported" = "wd-unlocker $VERSION" || { echo "wd-unlocker --version reported '$reported', expected 'wd-unlocker $VERSION'"; exit 1; }
-    check_helper_linkage ./wd-unlocker-helper
+    "$REPO_ROOT/scripts/check-helper-linkage.sh" ./wd-unlocker-helper
     echo "Tarball smoke check passed"
 )
 
