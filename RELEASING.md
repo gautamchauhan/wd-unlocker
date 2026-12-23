@@ -67,7 +67,7 @@ cargo fmt --all -- --check
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo build --release --workspace
-ldd target/release/wd-unlocker-helper
+scripts/check-helper-linkage.sh
 bash -n install.sh uninstall.sh
 ```
 
