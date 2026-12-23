@@ -37,7 +37,8 @@ fi
 while IFS= read -r helper; do
     deps="$(ldd "$helper")" || die "ldd failed for '$helper'."
     printf '%s:\n%s\n' "$helper" "$deps"
-    if printf '%s\n' "$deps" | grep -iE "$FORBIDDEN_LIBS" >&2; then
+    # Match library names only: a path may contain "gl" (glibc-hwcaps, for example).
+    if printf '%s\n' "$deps" | awk '{ print $1 }' | grep -iE "$FORBIDDEN_LIBS" >&2; then
         die "'$helper' links the forbidden libraries above."
     fi
 done <<< "$helpers"
