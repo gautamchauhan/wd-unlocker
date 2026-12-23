@@ -48,12 +48,33 @@ CLI OPTIONS:
 GUI OPTIONS:
         --theme <dark|light>                 Override system light/dark theme
         --screenshot <FILE.png>              Capture a PNG screenshot of the window and exit
-        --preview <locked|locked-filled|locked-error|unlocked|unlocked-warning|nolock|set-password|change-password|disable-password|blocked|empty|about>
+        --preview <{}>
                                              Render a preview state (useful with --screenshot)
 
     -h, --help              Print this help message
-    -V, --version           Print version information"
+    -V, --version           Print version information",
+        preview_state_names("|")
     );
+}
+
+/// Every `--preview` state, in the order the usage text and error messages list them.
+const PREVIEW_STATES: [(&str, PreviewMode); 12] = [
+    ("locked", PreviewMode::Locked),
+    ("locked-filled", PreviewMode::LockedFilled),
+    ("locked-error", PreviewMode::LockedError),
+    ("unlocked", PreviewMode::Unlocked),
+    ("unlocked-warning", PreviewMode::UnlockedWarning),
+    ("nolock", PreviewMode::NoLock),
+    ("set-password", PreviewMode::SetPassword),
+    ("change-password", PreviewMode::ChangePassword),
+    ("disable-password", PreviewMode::DisablePassword),
+    ("blocked", PreviewMode::Blocked),
+    ("empty", PreviewMode::Empty),
+    ("about", PreviewMode::About),
+];
+
+fn preview_state_names(separator: &str) -> String {
+    PREVIEW_STATES.map(|(name, _)| name).join(separator)
 }
 
 fn parse_gui_options(args: &[String]) -> Result<GuiOptions, String> {
@@ -74,31 +95,23 @@ fn parse_gui_options(args: &[String]) -> Result<GuiOptions, String> {
             }
             "--preview" => {
                 i += 1;
-                if i >= args.len() {
-                    return Err(
-                        "--preview requires a state: locked, locked-filled, locked-error, unlocked, unlocked-warning, nolock, set-password, change-password, disable-password, blocked, or empty"
-                            .to_string(),
-                    );
-                }
-                opts.preview = Some(match args[i].as_str() {
-                    "locked" => PreviewMode::Locked,
-                    "locked-filled" => PreviewMode::LockedFilled,
-                    "locked-error" => PreviewMode::LockedError,
-                    "unlocked" => PreviewMode::Unlocked,
-                    "unlocked-warning" => PreviewMode::UnlockedWarning,
-                    "nolock" => PreviewMode::NoLock,
-                    "set-password" => PreviewMode::SetPassword,
-                    "change-password" => PreviewMode::ChangePassword,
-                    "disable-password" => PreviewMode::DisablePassword,
-                    "blocked" => PreviewMode::Blocked,
-                    "empty" => PreviewMode::Empty,
-                    "about" => PreviewMode::About,
-                    other => {
-                        return Err(format!(
-                            "unknown --preview state '{other}' (expected locked, locked-filled, locked-error, unlocked, unlocked-warning, nolock, set-password, change-password, disable-password, blocked, empty, or about)"
-                        ));
-                    }
-                });
+                let Some(state) = args.get(i) else {
+                    return Err(format!(
+                        "--preview requires a state: {}",
+                        preview_state_names(", ")
+                    ));
+                };
+                let mode = PREVIEW_STATES
+                    .iter()
+                    .find(|(name, _)| name == state)
+                    .map(|(_, mode)| *mode)
+                    .ok_or_else(|| {
+                        format!(
+                            "unknown --preview state '{state}' (expected one of: {})",
+                            preview_state_names(", ")
+                        )
+                    })?;
+                opts.preview = Some(mode);
             }
             "--theme" => {
                 i += 1;
@@ -159,5 +172,31 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<GuiOptions, String> {
+        parse_gui_options(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn preview_accepts_every_listed_state() {
+        for (name, mode) in PREVIEW_STATES {
+            assert_eq!(parse(&["--preview", name]).unwrap().preview, Some(mode));
+        }
+    }
+
+    #[test]
+    fn preview_errors_name_every_state() {
+        for args in [&["--preview"][..], &["--preview", "nope"][..]] {
+            let error = parse(args).expect_err("should be rejected");
+            let (_, listed) = error.split_once(": ").unwrap();
+            let listed: Vec<&str> = listed.trim_end_matches(')').split(", ").collect();
+            assert_eq!(listed, PREVIEW_STATES.map(|(name, _)| name), "{error}");
+        }
     }
 }

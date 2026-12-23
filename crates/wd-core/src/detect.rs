@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::text::sanitize_for_display;
+
 pub const SUPPORTED_MODEL_PREFIXES: &[&str] = &["My Passport", "My Book"];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -10,7 +12,9 @@ pub struct DetectedDrive {
     pub block_device: String,
     pub block_name: String,
     pub sg_device: Option<String>,
+    /// Only for display: sanitized, so it can differ from what the drive reported.
     pub model: String,
+    /// Only for display, like `model`.
     pub serial: Option<String>,
     pub size_sectors: u64,
     pub usb_vid: Option<String>,
@@ -150,8 +154,8 @@ pub fn detect_wd_drives_in(sys_root: &Path) -> Vec<DetectedDrive> {
             block_device: format!("/dev/{name}"),
             block_name: name,
             sg_device,
-            model,
-            serial,
+            model: sanitize_for_display(&model),
+            serial: serial.as_deref().map(sanitize_for_display),
             size_sectors,
             usb_vid,
             usb_pid,
@@ -337,6 +341,33 @@ mod tests {
         assert!(drives[2].has_partitions);
 
         let _ = fs::remove_dir_all(&sys);
+    }
+
+    #[test]
+    fn detect_wd_drives_sanitizes_model_and_serial_but_matches_the_reported_model() {
+        let sys = make_temp_sysfs("sanitize");
+        let wd = |name: &'static str, model: &'static str| MockBlock {
+            name,
+            vendor: "WD",
+            model,
+            scsi_type: "0",
+            size: 1000,
+            sg: Some("sg0"),
+            partitions: &[],
+        };
+        create_mock_block(&sys, wd("sda", "My Passport\u{1b}[2J\u{202e}"));
+        fs::write(sys.join("block/sda/idVendor"), "1058\n").unwrap();
+        fs::write(sys.join("block/sda/serial"), "00\u{9b}00\u{200b}\n").unwrap();
+        // Not a supported model, although it looks like one.
+        create_mock_block(&sys, wd("sdb", "My\u{200b} Passport"));
+
+        let drives = detect_wd_drives_in(&sys);
+        assert_eq!(drives.len(), 1);
+        assert_eq!(drives[0].block_device, "/dev/sda");
+        assert_eq!(drives[0].model, "My Passport\u{fffd}[2J\u{fffd}");
+        assert_eq!(drives[0].serial.as_deref(), Some("00\u{fffd}00\u{fffd}"));
+
+        fs::remove_dir_all(&sys).unwrap();
     }
 
     #[test]

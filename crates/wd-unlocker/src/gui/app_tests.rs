@@ -1,14 +1,31 @@
 //! Tests that drive the whole GUI in preview mode (no hardware, D-Bus, or single-instance
-//! lock), one frame at a time.
+//! lock), one frame at a time. Submitted passwords go to a stub helper.
+
+use std::ffi::OsString;
+use std::fs::{DirBuilder, Permissions};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, TryRecvError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{self, Event, Key, Modifiers, Pos2, Rect, Vec2};
+use zeroize::Zeroizing;
 
 use super::{
     GuiOptions, PreviewMode, StatusTone, ThemeOverride, WdUnlockerApp, CONFIRM_PW_INPUT_ID_KEY,
-    CURRENT_PW_INPUT_ID_KEY, NEW_PW_INPUT_ID_KEY, PW_INPUT_ID_KEY,
+    CURRENT_PW_INPUT_ID_KEY, NEW_PW_INPUT_ID_KEY, PW_INPUT_ID_KEY, UNSAFE_HINT_MESSAGE,
 };
-use crate::residue_tests::{arm_scanner, key, keystrokes, leaks, SECRETS};
-use wd_core::ipc::MAX_PASSWORD_BYTES;
+use crate::residue_tests::{
+    arm_scanner, key, keystrokes, leaks, Armed, SECRET, SECRETS, WIDE_SECRET,
+};
+use wd_core::ipc::{
+    serialize_request_bounded, ErrorKind, HelperError, HelperRequest, HelperResponse,
+    MAX_PASSWORD_BYTES,
+};
+use wd_core::protocol::{
+    ChangePasswordOutcome, DisablePasswordOutcome, HintUpdate, SetPasswordOutcome, UnlockOutcome,
+};
 
 struct Harness {
     ctx: egui::Context,
@@ -30,16 +47,31 @@ impl Harness {
         harness
     }
 
-    fn frame(&mut self, events: Vec<Event>) {
+    fn frame(&mut self, events: Vec<Event>) -> egui::FullOutput {
         let raw = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(520.0, 580.0))),
             events,
             ..Default::default()
         };
         let mut frame = eframe::Frame::_new_kittest();
-        let _ = self.ctx.run(raw, |ctx| {
+        self.ctx.run(raw, |ctx| {
             eframe::App::update(&mut self.app, ctx, &mut frame);
-        });
+        })
+    }
+
+    /// Draws a frame and returns where the text starting with `prefix` is painted.
+    fn painted_text_rect(&mut self, prefix: &str) -> Rect {
+        let output = self.frame(vec![]);
+        output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text().starts_with(prefix) => {
+                    Some(text.visual_bounding_rect())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{prefix:?} is not painted"))
     }
 
     fn focus(&mut self, field_key: &str) {
@@ -168,7 +200,7 @@ fn gui_password_fields_leave_no_secret_fragments_in_freed_memory() {
     let baseline = leaks();
     for secret in SECRETS {
         // Unlock form: type, show and hide, press Enter (submitting is a no-op in preview
-        // mode, so the hand-off to the helper is not covered here), clear.
+        // mode; the test below covers the hand-off to the helper), clear.
         let mut gui = Harness::new(PreviewMode::Locked);
         gui.type_into(PW_INPUT_ID_KEY, secret);
         assert_eq!(&*gui.app.password, secret);
@@ -224,6 +256,21 @@ fn gui_password_fields_leave_no_secret_fragments_in_freed_memory() {
 }
 
 #[test]
+fn unsafe_hint_message_fits_beside_the_title() {
+    for preview in [PreviewMode::SetPassword, PreviewMode::ChangePassword] {
+        let mut gui = Harness::new(preview);
+        gui.app.hint_input = "my\u{200b}hint".to_string();
+        let title = gui.painted_text_rect("Password Hint (Optional");
+        let message = gui.painted_text_rect(UNSAFE_HINT_MESSAGE);
+        assert!(
+            title.right() + 8.0 <= message.left() && message.right() <= 520.0,
+            "{title:?} {message:?}"
+        );
+        assert!((title.center().y - message.center().y).abs() < 4.0);
+    }
+}
+
+#[test]
 fn rejected_password_edits_explain_why_in_the_banner() {
     let mut gui = Harness::new(PreviewMode::SetPassword);
     gui.focus(CONFIRM_PW_INPUT_ID_KEY);
@@ -253,4 +300,269 @@ fn rejected_password_edits_explain_why_in_the_banner() {
     );
     assert_eq!(gui.app.new_password.take_rejected_edit(), None);
     assert_eq!(gui.app.confirm_password.take_rejected_edit(), None);
+}
+
+/// Device path the fake drive reports. No real node can have this name, and both the real
+/// helper and the direct (root) path refuse it, so a submission can never reach a drive.
+const STUB_SG_DEVICE: &str = "/dev/sg-stub";
+/// As [`STUB_SG_DEVICE`], for submissions that the stub helper answers with "wrong password".
+const STUB_SG_DEVICE_WRONG: &str = "/dev/sg-stub-wrong";
+/// Not a valid block device name, so the partition rescan that follows an unlock stops before
+/// it calls UDisks2.
+const STUB_BLOCK_NAME: &str = "stub-drive";
+const STUB_WRONG_PASSWORD_MESSAGE: &str = "The stub helper says: wrong password";
+
+/// A stand-in for `wd-unlocker-helper`: a shell script that answers the requests it was given,
+/// and an error for anything else. While it exists, `WD_UNLOCKER_HELPER` points to it.
+struct StubHelper {
+    dir: PathBuf,
+    previous: Option<OsString>,
+}
+
+impl StubHelper {
+    /// Writes the script and points `WD_UNLOCKER_HELPER` at it. `_armed` shows that the caller
+    /// holds the residue lock: only one test at a time may change the variable.
+    fn install(_armed: &Armed, answers: &[(HelperRequest, &HelperResponse)]) -> Self {
+        // Uses only shell builtins, because the helper runs with an empty environment. `read`
+        // ends at the end of stdin, and the GUI side stops a helper that takes too long, so
+        // the stub cannot hang the test.
+        let mut script = String::from("#!/bin/sh\nIFS= read -r request\ncase \"$request\" in\n");
+        for (request, response) in answers {
+            let request = serialize_request_bounded(request).unwrap();
+            let request = std::str::from_utf8(&request).unwrap();
+            let response = serde_json::to_string(response).unwrap();
+            assert!(!request.contains('\'') && !response.contains('\''));
+            script += &format!("'{request}') printf '%s' '{response}' ;;\n");
+        }
+        let unexpected = HelperResponse::Error(HelperError {
+            kind: ErrorKind::HelperFailed,
+            message: "the stub helper got an unexpected request".to_string(),
+        });
+        let unexpected = serde_json::to_string(&unexpected).unwrap();
+        script += &format!("*) printf '%s' '{unexpected}' ;;\nesac\n");
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("wd_unlocker_stub_{}_{nanos}", std::process::id()));
+        DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let stub = Self {
+            dir,
+            previous: std::env::var_os("WD_UNLOCKER_HELPER"),
+        };
+        let path = stub.dir.join("helper.sh");
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, Permissions::from_mode(0o700)).unwrap();
+        // A process that another test starts at the wrong moment briefly holds the script open
+        // for writing, and running it then fails. Once it has run, that cannot happen again.
+        for _ in 0..1000 {
+            match Command::new(&path).stdin(Stdio::null()).output() {
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                _ => break,
+            }
+        }
+        std::env::set_var("WD_UNLOCKER_HELPER", &path);
+        stub
+    }
+}
+
+impl Drop for StubHelper {
+    fn drop(&mut self) {
+        match &self.previous {
+            Some(value) => std::env::set_var("WD_UNLOCKER_HELPER", value),
+            None => std::env::remove_var("WD_UNLOCKER_HELPER"),
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// The passwords that the submitted forms contain. They differ so that a request with the
+/// wrong one in a field does not match, and `NEW` catches copies of even two characters.
+const CURRENT: &str = SECRET;
+const NEW: &str = WIDE_SECRET;
+
+fn zeroizing(secret: &str) -> Zeroizing<String> {
+    Zeroizing::new(secret.to_string())
+}
+
+/// One password operation: how to submit it in the GUI and what must come of it.
+struct Operation {
+    panel: PreviewMode,
+    /// Fields to fill in, in order. Enter in the last one submits.
+    fields: &'static [(&'static str, &'static str)],
+    /// The request that the helper must receive for the given device.
+    request: fn(String) -> HelperRequest,
+    success: HelperResponse,
+    success_banner: (StatusTone, &'static str),
+    wrong_password_banner: &'static str,
+}
+
+fn operations() -> [Operation; 4] {
+    [
+        Operation {
+            panel: PreviewMode::Locked,
+            fields: &[(PW_INPUT_ID_KEY, CURRENT)],
+            request: |sg_device| HelperRequest::Unlock {
+                sg_device,
+                password: zeroizing(CURRENT),
+            },
+            success: HelperResponse::Unlock {
+                outcome: UnlockOutcome::Unlocked,
+            },
+            success_banner: (
+                StatusTone::Info,
+                "Unlocked, but partition rescan failed: invalid block device name: 'stub-drive'",
+            ),
+            wrong_password_banner: "Incorrect password. Please try again.",
+        },
+        Operation {
+            panel: PreviewMode::SetPassword,
+            fields: &[(NEW_PW_INPUT_ID_KEY, NEW), (CONFIRM_PW_INPUT_ID_KEY, NEW)],
+            request: |sg_device| HelperRequest::SetPassword {
+                sg_device,
+                new_password: zeroizing(NEW),
+                // The preview fills in this hint.
+                hint: Some("My favorite mountain trail".to_string()),
+            },
+            success: HelperResponse::SetPassword {
+                outcome: SetPasswordOutcome::PasswordSet,
+            },
+            success_banner: (
+                StatusTone::Success,
+                "Password lock enabled. Drive will lock on next reconnect.",
+            ),
+            // The real helper never answers this request that way, so the GUI has no wording
+            // of its own for it and shows the helper's message.
+            wrong_password_banner: STUB_WRONG_PASSWORD_MESSAGE,
+        },
+        Operation {
+            panel: PreviewMode::ChangePassword,
+            fields: &[
+                (CURRENT_PW_INPUT_ID_KEY, CURRENT),
+                (NEW_PW_INPUT_ID_KEY, NEW),
+                (CONFIRM_PW_INPUT_ID_KEY, NEW),
+            ],
+            request: |sg_device| HelperRequest::ChangePassword {
+                sg_device,
+                current_password: zeroizing(CURRENT),
+                new_password: zeroizing(NEW),
+                hint_update: HintUpdate::Keep,
+            },
+            success: HelperResponse::ChangePassword {
+                outcome: ChangePasswordOutcome { hint_warning: None },
+            },
+            success_banner: (
+                StatusTone::Success,
+                "Hardware password changed successfully.",
+            ),
+            wrong_password_banner: "Incorrect current password. Please try again.",
+        },
+        Operation {
+            panel: PreviewMode::DisablePassword,
+            fields: &[(CURRENT_PW_INPUT_ID_KEY, CURRENT)],
+            request: |sg_device| HelperRequest::DisablePassword {
+                sg_device,
+                current_password: zeroizing(CURRENT),
+            },
+            success: HelperResponse::DisablePassword {
+                outcome: DisablePasswordOutcome::Disabled { hint_warning: None },
+            },
+            success_banner: (StatusTone::Success, "Hardware password lock removed."),
+            wrong_password_banner: "Incorrect current password. Please try again.",
+        },
+    ]
+}
+
+/// Fills in the operation's form and submits it with Enter to the helper, through the same
+/// `start_*` function as in normal use. Returns once the worker thread is done and the GUI
+/// shows its result.
+fn submit(gui: &mut Harness, operation: &Operation, sg_device: &str) {
+    for entry in &mut gui.app.drives {
+        entry.drive.sg_device = Some(sg_device.to_string());
+        entry.drive.block_name = STUB_BLOCK_NAME.to_string();
+    }
+    for (field, text) in operation.fields {
+        gui.type_into(field, text);
+    }
+
+    // Preview mode turns the `start_*` functions off, so leave it for the frame that submits.
+    // It is on again when the result arrives, because the scan that follows a success would
+    // otherwise look for real drives.
+    gui.app.preview_mode = None;
+    gui.frame(vec![key(Key::Enter, Modifiers::NONE)]);
+    gui.app.preview_mode = Some(operation.panel);
+    assert!(gui.app.busy, "{:?}: Enter did not submit", operation.panel);
+
+    // Longer than the 25 s after which `call_helper` stops a helper that does not answer.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let wait = || {
+        assert!(Instant::now() < deadline, "the submission never finished");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    // Without the app's own sender, the channel closes when the worker thread is done.
+    let (tx, rx) = mpsc::channel();
+    gui.app.tx = tx;
+    while gui.app.busy {
+        wait();
+        gui.frame(vec![]);
+    }
+    loop {
+        match gui.app.rx.try_recv() {
+            Err(TryRecvError::Disconnected) => break,
+            Err(TryRecvError::Empty) => wait(),
+            Ok(_) => panic!("the worker sent a second message"),
+        }
+    }
+    gui.app.rx = rx;
+    gui.frame(vec![]);
+}
+
+#[test]
+fn submitting_passwords_to_the_helper_leaves_no_secret_fragments_in_freed_memory() {
+    // SAFETY: `geteuid` has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipped: as root, the GUI opens the device itself instead of using a helper");
+        return;
+    }
+    let armed = arm_scanner();
+    let operations = operations();
+    let wrong_password = HelperResponse::Error(HelperError {
+        kind: ErrorKind::WrongPassword,
+        message: STUB_WRONG_PASSWORD_MESSAGE.to_string(),
+    });
+    let mut answers = Vec::new();
+    for op in &operations {
+        answers.push(((op.request)(STUB_SG_DEVICE.into()), &op.success));
+        answers.push(((op.request)(STUB_SG_DEVICE_WRONG.into()), &wrong_password));
+    }
+    let _stub = StubHelper::install(&armed, &answers);
+
+    for op in &operations {
+        let baseline = leaks();
+        let mut gui = Harness::new(op.panel);
+
+        // The banners show that the stub gave the expected answer, which it only does if it
+        // got exactly the expected request.
+        submit(&mut gui, op, STUB_SG_DEVICE_WRONG);
+        assert_eq!(
+            gui.app.status_banner,
+            Some((StatusTone::Error, op.wrong_password_banner.to_string()))
+        );
+
+        submit(&mut gui, op, STUB_SG_DEVICE);
+        let (tone, message) = op.success_banner;
+        assert_eq!(gui.app.status_banner, Some((tone, message.to_string())));
+
+        drop(gui);
+        assert_eq!(
+            leaks() - baseline,
+            0,
+            "{:?}: password bytes (plaintext or hex) were freed without being zeroized",
+            op.panel
+        );
+    }
 }

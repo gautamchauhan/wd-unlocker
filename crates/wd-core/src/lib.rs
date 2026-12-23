@@ -2,6 +2,7 @@ pub mod detect;
 pub mod ipc;
 pub mod protocol;
 pub mod sg;
+pub mod text;
 
 /// Format a 512-byte sector count (from Linux `/sys/block/*/size`) as a human-readable size.
 pub fn format_size(size_sectors: u64) -> String {
