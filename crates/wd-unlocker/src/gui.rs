@@ -416,6 +416,8 @@ struct WdUnlockerApp {
     op_gen: u64,
     /// `wd_core::detect::is_still_attached`, except in tests, which have no real drive.
     is_still_attached: fn(&DetectedDrive) -> bool,
+    /// `hotplug::was_just_attached`, except in tests.
+    was_just_attached: fn(&DetectedDrive) -> bool,
     tx: Sender<WorkerMsg>,
     rx: Receiver<WorkerMsg>,
     _instance_guard: Option<SingleInstanceGuard>,
@@ -875,6 +877,7 @@ impl WdUnlockerApp {
             post_unlock_polls: Vec::new(),
             op_gen: 0,
             is_still_attached,
+            was_just_attached: hotplug::was_just_attached,
             tx,
             rx,
             _instance_guard: guard,
@@ -971,18 +974,19 @@ impl WdUnlockerApp {
         drives: &[DriveEntry],
         fingerprint: &DriveFingerprint,
     ) {
+        // The first scan has no earlier one to compare with, so there the age of the drive counts.
+        let is_first_scan = self.scanned_fingerprint.is_none();
+        let no_drives = DriveFingerprint::new();
+        let previous = self.scanned_fingerprint.as_ref().unwrap_or(&no_drives);
         let unready: Vec<&str> = drives
             .iter()
             .filter(|entry| entry.may_not_be_ready())
+            .filter(|entry| !is_first_scan || (self.was_just_attached)(&entry.drive))
             .map(|entry| entry.drive.block_name.as_str())
             .collect();
         self.retries = if self.post_unlock_polls.is_empty() {
-            self.retries.after_scan(
-                was_retry,
-                self.scanned_fingerprint.as_ref(),
-                fingerprint,
-                &unready,
-            )
+            self.retries
+                .after_scan(was_retry, previous, fingerprint, &unready)
         } else {
             // These already scan again a few times.
             hotplug::Retries::default()

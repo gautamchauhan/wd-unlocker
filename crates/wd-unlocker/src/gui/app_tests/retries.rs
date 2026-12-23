@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
+use wd_core::detect::{DetectedDrive, DriveFingerprint};
 use wd_core::ipc::{ErrorKind, HelperError, MAX_HELPER_STDIN_BYTES};
 
 use super::Harness;
@@ -56,6 +57,17 @@ struct Scans {
 impl Scans {
     /// The fake drive was just attached, and the scan for that is running.
     fn new() -> Self {
+        Self::with_previous_scan(Some(vec![]))
+    }
+
+    /// The app just started, and its first scan is running.
+    fn at_launch(was_just_attached: fn(&DetectedDrive) -> bool) -> Self {
+        let mut scans = Self::with_previous_scan(None);
+        scans.gui.app.was_just_attached = was_just_attached;
+        scans
+    }
+
+    fn with_previous_scan(fingerprint: Option<DriveFingerprint>) -> Self {
         let mut gui = Harness::new(PreviewMode::Empty);
         let (started_tx, started) = mpsc::channel();
         let (found, found_rx) = mpsc::channel();
@@ -72,7 +84,7 @@ impl Scans {
             (vec![entry], fingerprint)
         });
         gui.app.preview_mode = None;
-        gui.app.scanned_fingerprint = Some(vec![]);
+        gui.app.scanned_fingerprint = fingerprint;
         gui.app.start_refresh(&gui.ctx, false);
         let scans = Self {
             gui,
@@ -162,6 +174,29 @@ fn a_new_drive_that_is_not_ready_is_scanned_again_a_few_times() {
         scans.run_retry();
         scans.finish(not_ready());
     }
+    scans.assert_no_retry_left();
+}
+
+#[test]
+fn a_drive_attached_just_before_the_app_started_is_scanned_again_a_few_times() {
+    let mut scans = Scans::at_launch(|_| true);
+    scans.finish(not_ready());
+    // The note is shown meanwhile, and goes away by itself.
+    assert!(scans.gui.app.drives[0].setup_issue().is_some());
+    scans.run_retry();
+    scans.finish(not_ready());
+    scans.run_retry();
+    scans.finish(ready());
+    assert!(scans.gui.app.drives[0].setup_issue().is_none());
+    scans.assert_no_retry_left();
+}
+
+#[test]
+fn a_drive_attached_long_before_the_app_started_is_not_scanned_again() {
+    let mut scans = Scans::at_launch(|_| false);
+    scans.finish(not_ready());
+    assert!(scans.gui.app.drives[0].setup_issue().is_some());
+    scans.gui.frame(vec![]);
     scans.assert_no_retry_left();
 }
 

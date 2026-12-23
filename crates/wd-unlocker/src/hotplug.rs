@@ -1,6 +1,6 @@
 //! Background detection of WD drives being connected or removed.
 
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use wd_core::detect::{wd_drive_fingerprint, DetectedDrive, DriveFingerprint};
 
@@ -114,18 +114,16 @@ impl Retries {
     ///
     /// A drive that is not ready (its block name is in `unready`) gets all of them if it
     /// changed since the `previous` scan. If it did not, only the remaining ones are made, so a
-    /// drive that never gets ready is not scanned forever. The first scan starts none: its
-    /// drives may have been attached long ago.
+    /// drive that never gets ready is not scanned forever. For the first scan, whose drives may
+    /// have been attached long ago, `previous` is empty and `unready` should only have drives
+    /// that [`was_just_attached`].
     pub fn after_scan(
         self,
         was_retry: bool,
-        previous: Option<&DriveFingerprint>,
+        previous: &DriveFingerprint,
         scanned: &DriveFingerprint,
         unready: &[&str],
     ) -> Self {
-        let Some(previous) = previous else {
-            return Self::default();
-        };
         if unready.is_empty() {
             return Self::default();
         }
@@ -160,6 +158,25 @@ impl Retries {
         }
         self.delays.first().copied()
     }
+}
+
+/// How long after it was attached a drive may still not be ready.
+const SETTLE_TIME: Duration = Duration::from_secs(10);
+
+/// Whether `drive` was attached moments ago, going by the time of its `/dev/sg*` node: the kernel
+/// sets it when it creates the node, and udev when it handles the device.
+pub fn was_just_attached(drive: &DetectedDrive) -> bool {
+    was_just_attached_at(drive, SystemTime::now())
+}
+
+fn was_just_attached_at(drive: &DetectedDrive, now: SystemTime) -> bool {
+    let attached = drive
+        .sg_device
+        .as_ref()
+        .and_then(|node| std::fs::metadata(node).ok()?.modified().ok());
+    attached
+        .and_then(|attached| now.duration_since(attached).ok())
+        .is_some_and(|age| age <= SETTLE_TIME)
 }
 
 /// What to do about the next retry.
@@ -393,7 +410,7 @@ mod tests {
         ] {
             for was_retry in [false, true] {
                 assert_eq!(
-                    Retries::default().after_scan(was_retry, Some(previous), scanned, &["sdb"]),
+                    Retries::default().after_scan(was_retry, previous, scanned, &["sdb"]),
                     Retries::ALL
                 );
             }
@@ -408,15 +425,13 @@ mod tests {
         for delay in RETRY_DELAYS {
             assert_eq!(retries.next_delay(), Some(*delay));
             // A scan that is not a retry, such as one by the user, uses none up.
-            retries = retries.after_scan(false, Some(&fp), &fp, &["sdb"]);
+            retries = retries.after_scan(false, &fp, &fp, &["sdb"]);
             assert_eq!(retries.next_delay(), Some(*delay));
-            retries = retries
-                .after_start()
-                .after_scan(true, Some(&fp), &fp, &["sdb"]);
+            retries = retries.after_start().after_scan(true, &fp, &fp, &["sdb"]);
         }
         assert_eq!(retries.next_delay(), None);
         for was_retry in [false, true] {
-            let later = retries.after_scan(was_retry, Some(&fp), &fp, &["sdb"]);
+            let later = retries.after_scan(was_retry, &fp, &fp, &["sdb"]);
             assert_eq!(later.next_delay(), None);
         }
     }
@@ -441,7 +456,7 @@ mod tests {
         let before = vec![];
         let fp = vec![entry("sdb", "7", Some("/dev/sg1"), true)];
         for previous in [&before, &fp] {
-            let retries = Retries::ALL.after_scan(true, Some(previous), &fp, &[]);
+            let retries = Retries::ALL.after_scan(true, previous, &fp, &[]);
             assert_eq!(retries.next_delay(), None);
         }
     }
@@ -452,10 +467,34 @@ mod tests {
         let old = vec![entry("sdb", "7", Some("/dev/sg1"), true)];
         let both = vec![old[0].clone(), entry("sdc", "9", Some("/dev/sg2"), true)];
         // The newly attached sdc is ready; sdb was already not ready before.
-        assert_eq!(none.after_scan(false, Some(&old), &both, &["sdb"]), none);
-        // The first scan cannot tell when a drive was attached.
-        assert_eq!(none.after_scan(false, None, &old, &["sdb"]), none);
+        assert_eq!(none.after_scan(false, &old, &both, &["sdb"]), none);
         assert_eq!(none.next_delay(), None);
+    }
+
+    #[test]
+    fn a_drive_was_just_attached_if_its_sg_node_is_new() {
+        let node =
+            std::env::temp_dir().join(format!("wd_unlocker_test_node_{}", std::process::id()));
+        let file = std::fs::File::create(&node).unwrap();
+        let attached = SystemTime::now();
+        file.set_modified(attached).unwrap();
+        let mut sdb = drive("sdb", None);
+        sdb.sg_device = Some(node.to_str().unwrap().to_string());
+
+        assert!(was_just_attached_at(&sdb, attached));
+        assert!(was_just_attached_at(&sdb, attached + SETTLE_TIME));
+        let later = attached + SETTLE_TIME + Duration::from_secs(1);
+        assert!(!was_just_attached_at(&sdb, later));
+        // The clock was set back.
+        assert!(!was_just_attached_at(
+            &sdb,
+            attached - Duration::from_secs(1)
+        ));
+
+        std::fs::remove_file(&node).unwrap();
+        assert!(!was_just_attached_at(&sdb, attached));
+        sdb.sg_device = None;
+        assert!(!was_just_attached_at(&sdb, attached));
     }
 
     #[test]
