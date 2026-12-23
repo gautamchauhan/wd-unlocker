@@ -8,6 +8,7 @@ use std::path::Path;
 use libc::{c_int, c_uchar, c_uint, c_ushort};
 
 use crate::protocol::{ProtocolError, ScsiSense, ScsiTransport};
+use crate::text::sanitize_for_display;
 
 pub const SG_IO: libc::Ioctl = 0x2285;
 pub const SG_DXFER_TO_DEV: c_int = -2;
@@ -84,7 +85,7 @@ fn validate_wd_device_dir(device_dir: &Path, label: &str) -> Result<(), Protocol
     if vendor.trim() != "WD" {
         return Err(ProtocolError::InvalidDevice(format!(
             "{label}: vendor '{}' is not WD",
-            vendor.trim()
+            sanitize_for_display(vendor.trim())
         )));
     }
 
@@ -461,6 +462,14 @@ mod tests {
         // Western Digital idVendor 1058 -> allowed!
         fs::write(root.join("idVendor"), "1058\n").unwrap();
         assert!(validate_wd_sg_sysfs(&root, "sg0").is_ok());
+
+        // The reported vendor must match exactly, and is sanitized in the error message.
+        fs::write(dev.join("vendor"), "WD\u{200b}\u{1b}[2J\n").unwrap();
+        let err = validate_wd_sg_sysfs(&root, "sg0").unwrap_err().to_string();
+        assert!(
+            err.contains("vendor 'WD\u{fffd}\u{fffd}[2J' is not WD"),
+            "{err:?}"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

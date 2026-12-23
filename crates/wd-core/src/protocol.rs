@@ -1093,6 +1093,17 @@ mod tests {
     }
 
     #[test]
+    fn hint_with_khmer_word_breaks_round_trips() {
+        // Khmer separates words with a zero-width space.
+        let hint =
+            "\u{1786}\u{17d2}\u{1780}\u{17c2}\u{200b}\u{1781}\u{17d2}\u{1789}\u{17bb}\u{17c6}";
+        assert!(!hint_has_unsafe_chars(hint));
+        let salt: Vec<u16> = DEFAULT_SALT.encode_utf16().collect();
+        let sector = encode_hsb1_sector(None, 1000, &salt, Some(hint)).unwrap();
+        assert_eq!(parse_hsb1(&sector).unwrap().hint.as_deref(), Some(hint));
+    }
+
+    #[test]
     fn parse_hsb1_valid_with_and_without_hint() {
         let sector = build_valid_hsb1(1000, "WDC.", Some("my childhood pet"));
         let info = parse_hsb1(&sector).unwrap();

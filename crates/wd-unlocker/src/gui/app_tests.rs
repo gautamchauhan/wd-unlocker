@@ -5,7 +5,7 @@ use eframe::egui::{self, Event, Key, Modifiers, Pos2, Rect, Vec2};
 
 use super::{
     GuiOptions, PreviewMode, StatusTone, ThemeOverride, WdUnlockerApp, CONFIRM_PW_INPUT_ID_KEY,
-    CURRENT_PW_INPUT_ID_KEY, NEW_PW_INPUT_ID_KEY, PW_INPUT_ID_KEY,
+    CURRENT_PW_INPUT_ID_KEY, NEW_PW_INPUT_ID_KEY, PW_INPUT_ID_KEY, UNSAFE_HINT_MESSAGE,
 };
 use crate::residue_tests::{arm_scanner, key, keystrokes, leaks, SECRETS};
 use wd_core::ipc::MAX_PASSWORD_BYTES;
@@ -30,16 +30,31 @@ impl Harness {
         harness
     }
 
-    fn frame(&mut self, events: Vec<Event>) {
+    fn frame(&mut self, events: Vec<Event>) -> egui::FullOutput {
         let raw = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(520.0, 580.0))),
             events,
             ..Default::default()
         };
         let mut frame = eframe::Frame::_new_kittest();
-        let _ = self.ctx.run(raw, |ctx| {
+        self.ctx.run(raw, |ctx| {
             eframe::App::update(&mut self.app, ctx, &mut frame);
-        });
+        })
+    }
+
+    /// Draws a frame and returns where the text starting with `prefix` is painted.
+    fn painted_text_rect(&mut self, prefix: &str) -> Rect {
+        let output = self.frame(vec![]);
+        output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text().starts_with(prefix) => {
+                    Some(text.visual_bounding_rect())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{prefix:?} is not painted"))
     }
 
     fn focus(&mut self, field_key: &str) {
@@ -127,6 +142,21 @@ fn gui_password_fields_leave_no_secret_fragments_in_freed_memory() {
         0,
         "the GUI freed password bytes without zeroizing them"
     );
+}
+
+#[test]
+fn unsafe_hint_message_fits_beside_the_title() {
+    for preview in [PreviewMode::SetPassword, PreviewMode::ChangePassword] {
+        let mut gui = Harness::new(preview);
+        gui.app.hint_input = "my\u{200b}hint".to_string();
+        let title = gui.painted_text_rect("Password Hint (Optional");
+        let message = gui.painted_text_rect(UNSAFE_HINT_MESSAGE);
+        assert!(
+            title.right() + 8.0 <= message.left() && message.right() <= 520.0,
+            "{title:?} {message:?}"
+        );
+        assert!((title.center().y - message.center().y).abs() < 4.0);
+    }
 }
 
 #[test]
