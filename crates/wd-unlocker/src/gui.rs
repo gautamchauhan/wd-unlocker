@@ -28,8 +28,10 @@ use crate::single_instance::{self, InstanceAcquire, SingleInstanceGuard};
 use crate::theme;
 use crate::udisks::{self, VolumeInfo};
 use crate::VERSION;
+use focus_ring::paint_focus_ring;
 
 mod about;
+mod focus_ring;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviewMode {
@@ -214,6 +216,9 @@ struct WdPalette {
     input_bg: Color32,
     input_border: Color32,
     input_focus: Color32,
+    /// Keyboard focus ring of buttons in the window body, legible against the window and next
+    /// to the blue and red button fills. (Header buttons use `header_fg`.)
+    focus_ring: Color32,
     wd_blue: Color32,
     wd_blue_hover: Color32,
     wd_blue_disabled: Color32,
@@ -252,6 +257,7 @@ impl WdPalette {
                 input_bg: Color32::from_rgb(10, 15, 22),
                 input_border: Color32::from_rgb(44, 60, 86),
                 input_focus: Color32::from_rgb(46, 144, 240),
+                focus_ring: Color32::from_rgb(240, 245, 252),
                 wd_blue: Color32::from_rgb(0, 106, 184),
                 wd_blue_hover: Color32::from_rgb(16, 126, 212),
                 wd_blue_disabled: Color32::from_rgb(22, 36, 54),
@@ -287,6 +293,7 @@ impl WdPalette {
                 input_bg: Color32::from_rgb(252, 253, 255),
                 input_border: Color32::from_rgb(190, 204, 222),
                 input_focus: Color32::from_rgb(0, 103, 179),
+                focus_ring: Color32::from_rgb(0, 8, 20),
                 wd_blue: Color32::from_rgb(0, 96, 172),
                 wd_blue_hover: Color32::from_rgb(0, 114, 202),
                 wd_blue_disabled: Color32::from_rgb(218, 228, 240),
@@ -1824,19 +1831,16 @@ fn paint_button_icon(painter: &egui::Painter, center: Pos2, icon: ButtonIcon, co
 }
 
 /// Draw a sleek vector eye / eye-slash icon for the password visibility toggle.
-fn paint_eye_button(
-    ui: &mut egui::Ui,
-    visible: bool,
-    color: Color32,
-    hover_bg: Color32,
-) -> egui::Response {
+fn paint_eye_button(ui: &mut egui::Ui, visible: bool, palette: &WdPalette) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
     if resp.hovered() {
         ui.painter()
-            .rect_filled(rect, CornerRadius::same(6), hover_bg);
+            .rect_filled(rect, CornerRadius::same(6), palette.secondary_hover);
     }
+    paint_focus_ring(ui, &resp, 6, palette.focus_ring);
     let painter = ui.painter();
     let c = rect.center();
+    let color = palette.text_secondary;
     let stroke = Stroke::new(1.5_f32, color);
 
     let rx = 7.2_f32;
@@ -1897,6 +1901,7 @@ fn paint_header_button(
         };
         painter.rect_filled(rect, CornerRadius::same(7), hover_fill);
     }
+    paint_focus_ring(ui, &resp, 7, palette.header_fg);
 
     let fg = if !enabled {
         Color32::from_rgba_unmultiplied(
@@ -2306,6 +2311,7 @@ fn filled_action_button(
     };
 
     ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
+    paint_focus_ring(ui, &resp, 8, palette.focus_ring);
 
     if enabled {
         // Subtle 1px top highlight inside active filled button
@@ -2552,6 +2558,7 @@ fn secondary_button(
         Stroke::new(1.0_f32, palette.card_border),
         StrokeKind::Inside,
     );
+    paint_focus_ring(ui, &resp, 8, palette.focus_ring);
     let fg = if enabled {
         palette.text_primary
     } else {
@@ -3165,8 +3172,7 @@ impl eframe::App for WdUnlockerApp {
                                         let eye_resp = paint_eye_button(
                                             ui,
                                             self.show_new_password,
-                                            palette.text_secondary,
-                                            palette.secondary_hover,
+                                            &palette,
                                         )
                                         .on_hover_text(if self.show_new_password {
                                             "Hide passwords"
@@ -3457,8 +3463,7 @@ impl eframe::App for WdUnlockerApp {
                                         let eye_resp = paint_eye_button(
                                             ui,
                                             self.show_new_password,
-                                            palette.text_secondary,
-                                            palette.secondary_hover,
+                                            &palette,
                                         )
                                         .on_hover_text(if self.show_new_password {
                                             "Hide passwords"
@@ -3822,8 +3827,7 @@ impl eframe::App for WdUnlockerApp {
                                         let eye_resp = paint_eye_button(
                                             ui,
                                             self.show_new_password,
-                                            palette.text_secondary,
-                                            palette.secondary_hover,
+                                            &palette,
                                         )
                                         .on_hover_text(if self.show_new_password {
                                             "Hide password"
@@ -3969,8 +3973,7 @@ impl eframe::App for WdUnlockerApp {
                                         let eye_resp = paint_eye_button(
                                             ui,
                                             self.show_password,
-                                            palette.text_secondary,
-                                            palette.secondary_hover,
+                                            &palette,
                                         )
                                         .on_hover_text(if self.show_password {
                                             "Hide password"
@@ -4594,7 +4597,7 @@ mod tests {
     use super::*;
 
     /// WCAG 2.1 contrast ratio between two opaque colors.
-    fn contrast_ratio(a: Color32, b: Color32) -> f32 {
+    pub(super) fn contrast_ratio(a: Color32, b: Color32) -> f32 {
         fn luminance(c: Color32) -> f32 {
             let channel = |v: u8| {
                 let v = f32::from(v) / 255.0;
@@ -4620,7 +4623,7 @@ mod tests {
     /// Composite a translucent color over an opaque base the way egui renders it: `Color32`
     /// stores channels premultiplied (in linear space, by `from_rgba_unmultiplied`), and the
     /// glow renderer blends them in gamma space, giving `stored + base * (1 - alpha)`.
-    fn composite_over(top: Color32, base: Color32) -> Color32 {
+    pub(super) fn composite_over(top: Color32, base: Color32) -> Color32 {
         let alpha = f32::from(top.a()) / 255.0;
         let mix = |t: u8, u: u8| {
             (f32::from(t) + f32::from(u) * (1.0 - alpha))

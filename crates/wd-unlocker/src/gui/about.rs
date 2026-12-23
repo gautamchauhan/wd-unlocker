@@ -2,7 +2,7 @@
 
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 
-use super::{bold_font, mono_font, regular_font, secondary_button, WdPalette};
+use super::{bold_font, mono_font, paint_focus_ring, regular_font, secondary_button, WdPalette};
 use crate::VERSION;
 
 /// The app's display name. It names the drives the app works with: the app itself is not
@@ -136,12 +136,13 @@ pub(super) fn show_about_dialog(
                 // The app overrides the text color, so the link text needs an explicit color;
                 // the visuals color is used for the hover underline.
                 ui.visuals_mut().hyperlink_color = link_color;
-                ui.hyperlink_to(
+                let link = ui.hyperlink_to(
                     RichText::new(PROJECT_LINK_TEXT)
                         .font(regular_font(12.0))
                         .color(link_color),
                     PROJECT_URL,
                 );
+                paint_focus_ring(ui, &link, 2, palette.focus_ring);
             });
             ui.add_space(6.0);
             ui.label(
