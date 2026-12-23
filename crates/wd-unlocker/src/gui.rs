@@ -2065,6 +2065,22 @@ fn paint_eye_button(ui: &mut egui::Ui, visible: bool, palette: &WdPalette) -> eg
     resp
 }
 
+/// What the custom-painted button about to be added to `ui` reacts to.
+///
+/// A disabled button keeps the keyboard focus it already has, though pressing it does nothing.
+/// egui takes the focus from a widget that cannot have it, so pressing Enter on Refresh, which is
+/// disabled during the scan, would make the next Tab start over from the first button.
+fn button_sense(ui: &egui::Ui, enabled: bool) -> Sense {
+    let id = ui.next_auto_id();
+    if enabled {
+        Sense::click()
+    } else if ui.memory(|m| m.has_focus(id)) {
+        Sense::focusable_noninteractive()
+    } else {
+        Sense::hover()
+    }
+}
+
 #[derive(Clone, Copy)]
 enum HeaderAction {
     About,
@@ -2079,11 +2095,7 @@ fn paint_header_button(
     enabled: bool,
     palette: &WdPalette,
 ) -> egui::Response {
-    let sense = if enabled {
-        Sense::click()
-    } else {
-        Sense::hover()
-    };
+    let sense = button_sense(ui, enabled);
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), sense);
     let painter = ui.painter();
     let c = rect.center();
@@ -2488,11 +2500,7 @@ fn filled_action_button(
     pressed_fill: Color32,
     palette: &WdPalette,
 ) -> egui::Response {
-    let sense = if enabled {
-        Sense::click()
-    } else {
-        Sense::hover()
-    };
+    let sense = button_sense(ui, enabled);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 40.0), sense);
     let fill = if !enabled {
         palette.wd_blue_disabled
@@ -2734,11 +2742,7 @@ fn secondary_button(
     width: f32,
     palette: &WdPalette,
 ) -> egui::Response {
-    let sense = if enabled {
-        Sense::click()
-    } else {
-        Sense::hover()
-    };
+    let sense = button_sense(ui, enabled);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 40.0), sense);
     let fill = if enabled && resp.hovered() {
         palette.secondary_hover
@@ -2875,7 +2879,8 @@ impl eframe::App for WdUnlockerApp {
                     header_rect.min,
                     Pos2::new(header_rect.right() - 148.0, header_rect.bottom()),
                 );
-                let drag_resp = ui.interact(drag_rect, ui.id().with("titlebar_drag"), Sense::drag());
+                // `Sense::drag()` would also make it a Tab stop, where no key does anything.
+                let drag_resp = ui.interact(drag_rect, ui.id().with("titlebar_drag"), Sense::DRAG);
                 if drag_resp.drag_started_by(egui::PointerButton::Primary) {
                     ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                 }
