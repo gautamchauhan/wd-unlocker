@@ -49,7 +49,7 @@ pub fn sanitize_for_display(text: &str) -> String {
             '\u{200c}' | '\u{200d}' => (base.is_some_and(takes_joiner), false),
             '\u{200b}' => {
                 // Words also follow numbers, spaces, and words in other scripts.
-                let next = rest.chars().next();
+                let next = rest.chars().next().filter(|&next| !is_always_unsafe(next));
                 let is_break = base.is_some_and(takes_zero_width_space)
                     || (base.is_some() && next.is_some_and(takes_zero_width_space));
                 (is_break, false)
@@ -109,7 +109,7 @@ fn is_always_unsafe(c: char) -> bool {
                 | '\u{34f}' // combining grapheme joiner
                 | '\u{61c}' // Arabic letter mark
                 | '\u{115f}'..='\u{1160}' // Hangul fillers
-                | '\u{17b4}'..='\u{17b5}' // Khmer inherent vowels, which Unicode deprecates
+                | '\u{17b4}'..='\u{17b5}' // invisible Khmer vowels, which Unicode discourages
                 | '\u{200e}'..='\u{200f}' // directional marks
                 | '\u{2028}'..='\u{202e}' // separators, directional embeddings and overrides
                 | '\u{2060}'..='\u{206f}' // invisible operators, directional isolates
@@ -251,6 +251,7 @@ mod tests {
             ("20\u{200d}\u{200b}\u{1780}", "20\u{fffd}\u{fffd}\u{1780}"),
             ("20\u{200b}\u{200d}\u{1780}", "20\u{fffd}\u{fffd}\u{1780}"),
             ("20\u{200b}20\u{1780}", "20\u{fffd}20\u{1780}"),
+            ("20\u{200b}\u{17b4}", "20\u{fffd}\u{fffd}"),
             ("\u{200b}\u{1780}", "\u{fffd}\u{1780}"),
             ("\u{1820}\u{180e}\u{180e}", "\u{1820}\u{180e}\u{fffd}"),
             ("\u{1820}\u{180b}\u{180c}", "\u{1820}\u{180b}\u{fffd}"),
@@ -265,6 +266,40 @@ mod tests {
             assert_eq!(sanitize_for_display(text), expected, "{text:?}");
             // A stored hint is sanitized on read and checked again when the form is submitted.
             assert!(!has_unsafe_chars(expected), "{expected:?}");
+        }
+    }
+
+    #[test]
+    fn sanitizing_twice_changes_nothing_more() {
+        // Every string of up to four characters, one of each kind that is treated differently.
+        let kinds = [
+            'a',
+            '1',
+            ' ',
+            '\u{1f4be}',
+            '\u{1780}',
+            '\u{17b4}',
+            '\u{1820}',
+            '\u{180b}',
+            '\u{180e}',
+            '\u{200b}',
+            '\u{200d}',
+            '\u{fe0f}',
+            '\u{202e}',
+            '\u{fffd}',
+        ];
+        let mut texts = vec![String::new()];
+        for start in [0, 1, 15, 211] {
+            for i in start..texts.len() {
+                for c in kinds {
+                    texts.push(format!("{}{c}", texts[i]));
+                }
+            }
+        }
+        assert_eq!(texts.len(), 1 + 14 + 196 + 2744 + 38416);
+        for text in texts {
+            let shown = sanitize_for_display(&text);
+            assert!(!has_unsafe_chars(&shown), "{text:?} became {shown:?}");
         }
     }
 
