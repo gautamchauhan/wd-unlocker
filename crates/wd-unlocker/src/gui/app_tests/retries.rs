@@ -3,17 +3,18 @@
 
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui;
-use wd_core::detect::{DetectedDrive, DriveFingerprint};
+use wd_core::detect::DriveFingerprint;
 use wd_core::ipc::{ErrorKind, HelperError, MAX_HELPER_STDIN_BYTES};
 
 use super::Harness;
 use crate::gui::{
-    build_preview_drives, probe_state, DriveEntry, DriveProbeState, HelperLock, PreviewMode,
-    SetupIssue, WdUnlockerApp, WorkerMsg, PW_INPUT_ID_KEY,
+    build_preview_drives, probe_drives, probe_state, DriveEntry, DriveProbeState, HelperLock,
+    PreviewMode, SetupIssue, WdUnlockerApp, WorkerMsg, PW_INPUT_ID_KEY,
 };
+use crate::hotplug::tests::device_node;
 
 const TIMEOUT: Duration = Duration::from_secs(60);
 /// Not a valid block device name, so udisks is never asked about it.
@@ -57,17 +58,16 @@ struct Scans {
 impl Scans {
     /// The fake drive was just attached, and the scan for that is running.
     fn new() -> Self {
-        Self::with_previous_scan(Some(vec![]))
+        // Only the first scan needs to know how old the drive is.
+        Self::with_previous_scan(Some(vec![]), false)
     }
 
     /// The app just started, and its first scan is running.
-    fn at_launch(was_just_attached: fn(&DetectedDrive) -> bool) -> Self {
-        let mut scans = Self::with_previous_scan(None);
-        scans.gui.app.was_just_attached = was_just_attached;
-        scans
+    fn at_launch(just_attached: bool) -> Self {
+        Self::with_previous_scan(None, just_attached)
     }
 
-    fn with_previous_scan(fingerprint: Option<DriveFingerprint>) -> Self {
+    fn with_previous_scan(fingerprint: Option<DriveFingerprint>, just_attached: bool) -> Self {
         let mut gui = Harness::new(PreviewMode::Empty);
         let (started_tx, started) = mpsc::channel();
         let (found, found_rx) = mpsc::channel();
@@ -80,6 +80,7 @@ impl Scans {
             let mut entry = build_preview_drives(PreviewMode::Locked).remove(0);
             entry.drive.block_name = FAKE_BLOCK_NAME.to_string();
             entry.probe = probe;
+            entry.just_attached = just_attached;
             let fingerprint = vec![(FAKE_BLOCK_NAME.into(), Some("7".into()), None, false)];
             (vec![entry], fingerprint)
         });
@@ -179,7 +180,7 @@ fn a_new_drive_that_is_not_ready_is_scanned_again_a_few_times() {
 
 #[test]
 fn a_drive_attached_just_before_the_app_started_is_scanned_again_a_few_times() {
-    let mut scans = Scans::at_launch(|_| true);
+    let mut scans = Scans::at_launch(true);
     scans.finish(not_ready());
     // The note is shown meanwhile, and goes away by itself.
     assert!(scans.gui.app.drives[0].setup_issue().is_some());
@@ -192,8 +193,34 @@ fn a_drive_attached_just_before_the_app_started_is_scanned_again_a_few_times() {
 }
 
 #[test]
+fn slow_probes_do_not_make_a_new_drive_look_old() {
+    let (files, drives): (Vec<_>, Vec<_>) = ["no-drive-1", "no-drive-2"]
+        .into_iter()
+        .map(|name| {
+            let (file, node) = device_node(SystemTime::now());
+            let mut drive = build_preview_drives(PreviewMode::Locked).remove(0).drive;
+            drive.block_name = name.to_string();
+            drive.block_device = format!("/dev/{name}");
+            drive.sg_device = Some(node);
+            drive.has_partitions = false;
+            (file, drive)
+        })
+        .unzip();
+    let entries = probe_drives(drives, |_| {
+        for file in &files {
+            file.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+        }
+        not_ready()
+    });
+    assert_eq!(entries.len(), 2);
+    for entry in entries {
+        assert!(entry.just_attached, "{}", entry.drive.block_name);
+    }
+}
+
+#[test]
 fn a_drive_attached_long_before_the_app_started_is_not_scanned_again() {
-    let mut scans = Scans::at_launch(|_| false);
+    let mut scans = Scans::at_launch(false);
     scans.finish(not_ready());
     assert!(scans.gui.app.drives[0].setup_issue().is_some());
     scans.gui.frame(vec![]);

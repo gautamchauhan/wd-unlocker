@@ -86,6 +86,8 @@ struct DriveEntry {
     drive: DetectedDrive,
     probe: DriveProbeState,
     volume: Option<VolumeInfo>,
+    /// `hotplug::was_just_attached` when the scan found the drive.
+    just_attached: bool,
 }
 
 const PW_INPUT_ID_KEY: &str = "wd_unlocker_password_input";
@@ -416,8 +418,6 @@ struct WdUnlockerApp {
     op_gen: u64,
     /// `wd_core::detect::is_still_attached`, except in tests, which have no real drive.
     is_still_attached: fn(&DetectedDrive) -> bool,
-    /// `hotplug::was_just_attached`, except in tests.
-    was_just_attached: fn(&DetectedDrive) -> bool,
     tx: Sender<WorkerMsg>,
     rx: Receiver<WorkerMsg>,
     _instance_guard: Option<SingleInstanceGuard>,
@@ -624,6 +624,7 @@ fn build_preview_drives(mode: PreviewMode) -> Vec<DriveEntry> {
             hint,
         }),
         volume,
+        just_attached: false,
     }];
 
     if mode == PreviewMode::UnlockedWarning {
@@ -646,6 +647,7 @@ fn build_preview_drives(mode: PreviewMode) -> Vec<DriveEntry> {
                 hint: Some("Backup archive".to_string()),
             }),
             volume: None,
+            just_attached: false,
         });
     }
 
@@ -721,11 +723,26 @@ fn probe_state(helper: &HelperLock, drive: &DetectedDrive) -> DriveProbeState {
 fn scan_drives(helper: &HelperLock) -> ScanResult {
     // Taken before detection so any change after this point is still rescanned.
     let fingerprint = wd_drive_fingerprint();
-    let detected = detect_wd_drives();
-    let mut entries: Vec<DriveEntry> = detected
+    let drives = probe_drives(detect_wd_drives(), |drive| probe_state(helper, drive));
+    (drives, fingerprint)
+}
+
+fn probe_drives(
+    detected: Vec<DetectedDrive>,
+    probe: impl Fn(&DetectedDrive) -> DriveProbeState,
+) -> Vec<DriveEntry> {
+    // Probes can take many seconds, so look at the age of every drive before the first one.
+    let detected: Vec<(DetectedDrive, bool)> = detected
         .into_iter()
         .map(|drive| {
-            let probe = probe_state(helper, &drive);
+            let just_attached = hotplug::was_just_attached(&drive);
+            (drive, just_attached)
+        })
+        .collect();
+    let mut entries: Vec<DriveEntry> = detected
+        .into_iter()
+        .map(|(drive, just_attached)| {
+            let probe = probe(&drive);
             let is_hw_unlocked = matches!(
                 &probe,
                 DriveProbeState::Hardware(p)
@@ -740,6 +757,7 @@ fn scan_drives(helper: &HelperLock) -> ScanResult {
                 drive,
                 probe,
                 volume,
+                just_attached,
             }
         })
         .collect();
@@ -758,7 +776,7 @@ fn scan_drives(helper: &HelperLock) -> ScanResult {
             .cmp(&rank(b))
             .then_with(|| a.drive.block_name.cmp(&b.drive.block_name))
     });
-    (entries, fingerprint)
+    entries
 }
 
 impl WdUnlockerApp {
@@ -877,7 +895,6 @@ impl WdUnlockerApp {
             post_unlock_polls: Vec::new(),
             op_gen: 0,
             is_still_attached,
-            was_just_attached: hotplug::was_just_attached,
             tx,
             rx,
             _instance_guard: guard,
@@ -981,7 +998,7 @@ impl WdUnlockerApp {
         let unready: Vec<&str> = drives
             .iter()
             .filter(|entry| entry.may_not_be_ready())
-            .filter(|entry| !is_first_scan || (self.was_just_attached)(&entry.drive))
+            .filter(|entry| !is_first_scan || entry.just_attached)
             .map(|entry| entry.drive.block_name.as_str())
             .collect();
         self.retries = if self.post_unlock_polls.is_empty() {

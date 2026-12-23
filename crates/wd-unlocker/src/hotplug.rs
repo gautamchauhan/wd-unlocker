@@ -163,20 +163,20 @@ impl Retries {
 /// How long after it was attached a drive may still not be ready.
 const SETTLE_TIME: Duration = Duration::from_secs(10);
 
-/// Whether `drive` was attached moments ago, going by the time of its `/dev/sg*` node: the kernel
-/// sets it when it creates the node, and udev when it handles the device.
+/// Whether `drive` was attached moments ago, going by the times of its device nodes: the kernel
+/// sets them when it creates a node, and udev when it handles the device. The disk's own node can
+/// be much newer than the `/dev/sg*` one, as the kernel first waits for the disk to spin up.
 pub fn was_just_attached(drive: &DetectedDrive) -> bool {
     was_just_attached_at(drive, SystemTime::now())
 }
 
 fn was_just_attached_at(drive: &DetectedDrive, now: SystemTime) -> bool {
-    let attached = drive
-        .sg_device
-        .as_ref()
-        .and_then(|node| std::fs::metadata(node).ok()?.modified().ok());
-    attached
-        .and_then(|attached| now.duration_since(attached).ok())
-        .is_some_and(|age| age <= SETTLE_TIME)
+    [Some(&drive.block_device), drive.sg_device.as_ref()]
+        .into_iter()
+        .flatten()
+        .filter_map(|node| std::fs::metadata(node).ok()?.modified().ok())
+        .filter_map(|changed| now.duration_since(changed).ok())
+        .any(|age| age <= SETTLE_TIME)
 }
 
 /// What to do about the next retry.
@@ -217,7 +217,11 @@ pub fn decide_retry(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use std::fs::File;
+    use std::os::fd::AsRawFd;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
     use super::*;
 
     fn drive(name: &str, attach_id: Option<&str>) -> DetectedDrive {
@@ -471,30 +475,51 @@ mod tests {
         assert_eq!(none.next_delay(), None);
     }
 
+    /// A file standing in for a device node last changed at `modified`, and its path. It has no
+    /// name on disk, so nothing is left behind, and the path works while the file is open.
+    pub(crate) fn device_node(modified: SystemTime) -> (File, String) {
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        let name = format!(
+            "wd_unlocker_node_{}_{}",
+            std::process::id(),
+            COUNT.fetch_add(1, Ordering::Relaxed)
+        );
+        let path = std::env::temp_dir().join(name);
+        let file = File::create_new(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        file.set_modified(modified).unwrap();
+        let path = format!("/proc/self/fd/{}", file.as_raw_fd());
+        (file, path)
+    }
+
     #[test]
-    fn a_drive_was_just_attached_if_its_sg_node_is_new() {
-        let node =
-            std::env::temp_dir().join(format!("wd_unlocker_test_node_{}", std::process::id()));
-        let file = std::fs::File::create(&node).unwrap();
-        let attached = SystemTime::now();
-        file.set_modified(attached).unwrap();
-        let mut sdb = drive("sdb", None);
-        sdb.sg_device = Some(node.to_str().unwrap().to_string());
-
-        assert!(was_just_attached_at(&sdb, attached));
-        assert!(was_just_attached_at(&sdb, attached + SETTLE_TIME));
-        let later = attached + SETTLE_TIME + Duration::from_secs(1);
-        assert!(!was_just_attached_at(&sdb, later));
+    fn a_drive_was_just_attached_if_one_of_its_nodes_is_new() {
+        let now = SystemTime::now();
+        let second = Duration::from_secs(1);
+        let (_new, new) = device_node(now);
+        let (_settling, settling) = device_node(now - SETTLE_TIME);
+        let (_old, old) = device_node(now - SETTLE_TIME - second);
         // The clock was set back.
-        assert!(!was_just_attached_at(
-            &sdb,
-            attached - Duration::from_secs(1)
-        ));
+        let (_future, future) = device_node(now + second);
+        let missing = "/dev/no-such-node".to_string();
 
-        std::fs::remove_file(&node).unwrap();
-        assert!(!was_just_attached_at(&sdb, attached));
-        sdb.sg_device = None;
-        assert!(!was_just_attached_at(&sdb, attached));
+        for (block, sg, expected) in [
+            (&missing, Some(&new), true),
+            (&missing, Some(&settling), true),
+            // The disk can appear long after its sg node, when it first has to spin up.
+            (&new, Some(&old), true),
+            (&new, None, true),
+            (&old, Some(&old), false),
+            (&old, Some(&future), false),
+            (&missing, Some(&missing), false),
+            (&missing, None, false),
+        ] {
+            let mut sdb = drive("sdb", None);
+            sdb.block_device = block.clone();
+            sdb.sg_device = sg.cloned();
+            let result = was_just_attached_at(&sdb, now);
+            assert_eq!(result, expected, "{block} {sg:?}");
+        }
     }
 
     #[test]
