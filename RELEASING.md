@@ -68,7 +68,7 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo build --release --workspace
 ldd target/release/wd-unlocker-helper
-bash -n install.sh uninstall.sh
+printf '%s\0' install.sh uninstall.sh scripts/*.sh | xargs -0 -n1 bash -n
 ```
 
 Commit and open a PR referencing the tracking issue (`Fixes #<issue>`):
