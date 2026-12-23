@@ -6,10 +6,9 @@
 #
 # Usage: scripts/check-helper-linkage.sh [helper-binary]
 #
-# Without an argument it checks the helper's crates, builds the release
-# workspace, and checks the helper binary cargo reports, so a configured
-# CARGO_TARGET_DIR, build.target-dir, or build.target can't make it check a
-# stale binary or none at all. With an argument it checks only that binary.
+# Without an argument it builds the release workspace and checks the helper
+# binary cargo reports, so a configured CARGO_TARGET_DIR, build.target-dir, or
+# build.target can't make it check a stale binary or none at all.
 
 set -euo pipefail
 
@@ -32,28 +31,30 @@ die() {
 
 if [ "$#" -gt 1 ]; then
     die "usage: scripts/check-helper-linkage.sh [helper-binary]"
-elif [ "$#" -eq 1 ]; then
+fi
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+
+# ldd does not show libraries that are loaded at run time, as GUI crates do, so
+# check the crates too. Listing the whole workspace includes the features its
+# other crates turn on, as in the release build.
+crates="$(cd "$REPO_ROOT" && cargo tree --workspace --no-dedupe --prefix depth --edges normal,build \
+    | awk '/^0/ { in_helper = ($1 == "0wd-unlocker-helper") }
+           in_helper { sub(/^[0-9]+/, "", $1); print $1 }' | sort -u)" \
+    || die "could not list the crates wd-unlocker-helper is built from."
+[ -n "$crates" ] || die "cargo tree did not list wd-unlocker-helper."
+# shellcheck disable=SC2086 # one crate name per word
+unexpected="$(printf '%s\n' "$crates" | grep -vxF "$(printf '%s\n' $ALLOWED_CRATES)" || [ $? -eq 1 ])" \
+    || die "could not compare the crates with ALLOWED_CRATES."
+if [ -n "$unexpected" ]; then
+    printf '%s\n' "$unexpected" >&2
+    die "wd-unlocker-helper is built from the crates above, which are not in ALLOWED_CRATES in this script."
+fi
+echo "wd-unlocker-helper is built from known crates only"
+
+if [ "$#" -eq 1 ]; then
     helpers="$1"
 else
-    cd "$(dirname "${BASH_SOURCE[0]}")/.."
-
-    # ldd lists only libraries that are linked directly, and GUI crates load
-    # theirs at run time, so check the crates too. Listing the whole workspace
-    # includes the features its other crates turn on, as in the build below.
-    crates="$(cargo tree --workspace --no-dedupe --prefix depth --edges normal,build --target all \
-        | awk '/^0/ { in_helper = ($1 == "0wd-unlocker-helper") }
-               in_helper { sub(/^[0-9]+/, "", $1); print $1 }' | sort -u)" \
-        || die "could not list the crates wd-unlocker-helper is built from."
-    [ -n "$crates" ] || die "cargo tree did not list wd-unlocker-helper."
-    # shellcheck disable=SC2086 # one crate name per word
-    unexpected="$(printf '%s\n' "$crates" | grep -vxF "$(printf '%s\n' $ALLOWED_CRATES)" || [ $? -eq 1 ])" \
-        || die "could not compare the crates with ALLOWED_CRATES."
-    if [ -n "$unexpected" ]; then
-        printf '%s\n' "$unexpected" >&2
-        die "wd-unlocker-helper is built from the crates above, which are not in ALLOWED_CRATES in this script."
-    fi
-    echo "wd-unlocker-helper is built from known crates only"
-
+    cd "$REPO_ROOT"
     messages="$(cargo build --release --workspace --message-format=json-render-diagnostics)" \
         || die "cargo build failed."
     # One path per configured target triple. Cargo reports up-to-date binaries too.
