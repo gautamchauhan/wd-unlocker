@@ -481,6 +481,8 @@ fn operations() -> [Operation; 4] {
 /// `start_*` function as in normal use. Returns once the worker thread is done and the GUI
 /// shows its result.
 fn submit(gui: &mut Harness, operation: &Operation, sg_device: &str) {
+    // The stub drive is not attached, which the check before each operation would notice.
+    gui.app.is_still_attached = |_| true;
     for entry in &mut gui.app.drives {
         entry.drive.sg_device = Some(sg_device.to_string());
         entry.drive.block_name = STUB_BLOCK_NAME.to_string();
