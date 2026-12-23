@@ -129,7 +129,7 @@ validate_binary() {
     fi
     # Compare with the bash running this script, which is native to this system.
     local host_arch target_arch
-    host_arch="$(elf_arch "/proc/$$/exe")"
+    host_arch="$(elf_arch "/proc/$$/exe")" || host_arch=""
     target_arch="$(elf_arch "$target")"
     if [ -z "$host_arch" ]; then
         echo "Error: Could not determine this system's architecture from /proc/$$/exe." >&2
