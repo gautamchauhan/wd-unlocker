@@ -3,11 +3,11 @@
 use std::sync::{mpsc, Arc, Mutex};
 
 use eframe::egui::{
-    Event, Id, Key, Modifiers, PointerButton, Pos2, Rect, ViewportCommand, ViewportId,
+    Event, Id, Key, Modifiers, PointerButton, Pos2, Rect, Shape, ViewportCommand, ViewportId,
 };
 
 use super::{key, Harness};
-use crate::gui::{build_preview_drives, PreviewMode};
+use crate::gui::{build_preview_drives, DriveEntry, DriveProbeState, PreviewMode};
 
 impl Harness {
     fn press(&mut self, pressed: Key) {
@@ -21,6 +21,21 @@ impl Harness {
 
     fn focused_rect(&self) -> Option<Rect> {
         self.ctx.read_response(self.focused()?).map(|r| r.rect)
+    }
+
+    /// The text painted on the widget that has the focus.
+    fn focused_text(&mut self) -> Option<String> {
+        let output = self.frame(vec![]);
+        let rect = self.focused_rect()?;
+        output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                Shape::Text(text) if rect.contains(text.visual_bounding_rect().center()) => {
+                    Some(text.galley.text().to_string())
+                }
+                _ => None,
+            })
     }
 
     /// Presses Tab until the focus is on the widget at `pos`.
@@ -108,33 +123,76 @@ fn a_scan_button_keeps_the_focus_while_it_scans() {
     }
 }
 
+fn unlocked_without_volume(has_partitions: bool) -> Vec<DriveEntry> {
+    let mut drives = build_preview_drives(PreviewMode::Unlocked);
+    drives[0].volume = None;
+    drives[0].drive.has_partitions = has_partitions;
+    drives
+}
+
+/// Moves the focus to `button`, shows `after` as a finished scan would, and returns whether
+/// `button` still has the focus. Panics if another widget got it.
+fn keeps_focus(mut gui: Harness, button: &str, after: Vec<DriveEntry>) -> bool {
+    let pos = gui.painted_text_rect(button).center();
+    let focused = gui.tab_to(pos);
+    gui.app.busy = true;
+    gui.frame(vec![]);
+    assert_eq!(gui.focused(), Some(focused), "{button} while busy");
+
+    gui.app.busy = false;
+    gui.app.close_panel(&gui.ctx);
+    gui.app.drives = after;
+    gui.frame(vec![]);
+    gui.frame(vec![]);
+    if gui.focused().is_none() {
+        return false;
+    }
+    let focused = gui.focused_text();
+    assert_eq!(focused.as_deref(), Some(button), "who got the focus?");
+    true
+}
+
 #[test]
 fn the_focus_does_not_jump_to_another_button_when_the_view_changes() {
-    for (form, button, after) in [
-        (
-            PreviewMode::LockedFilled,
-            "Unlock Drive",
-            PreviewMode::Unlocked,
-        ),
-        (
-            PreviewMode::Empty,
-            "Scan for WD Drives",
-            PreviewMode::Unlocked,
-        ),
-        (PreviewMode::Blocked, "Check Again", PreviewMode::NoLock),
-    ] {
-        let mut gui = Harness::new(form);
-        let pos = gui.painted_text_rect(button).center();
-        let focused = gui.tab_to(pos);
-        gui.app.busy = true;
-        gui.frame(vec![]);
-        assert_eq!(gui.focused(), Some(focused), "{button} while busy");
+    use PreviewMode::{Blocked, ChangePassword, Empty, LockedFilled, NoLock, Unlocked};
 
-        gui.app.busy = false;
-        gui.app.drives = build_preview_drives(after);
-        gui.frame(vec![]);
-        gui.frame(vec![]);
-        assert_eq!(gui.focused(), None, "{button} is gone");
+    for (before, button, after) in [
+        (Empty, "Scan for WD Drives", build_preview_drives(Unlocked)),
+        // Here the only button in the same place is Done, which closes the app.
+        (Empty, "Scan for WD Drives", unlocked_without_volume(true)),
+        (Empty, "Scan for WD Drives", unlocked_without_volume(false)),
+        (Blocked, "Check Again", build_preview_drives(NoLock)),
+        (Blocked, "Check Again", unlocked_without_volume(true)),
+        (Blocked, "Check Again", unlocked_without_volume(false)),
+        (Blocked, "Check Again", vec![]),
+        (LockedFilled, "Unlock Drive", build_preview_drives(Unlocked)),
+        // The button in the panel, not the one that opens it.
+        (
+            ChangePassword,
+            "Change Password",
+            build_preview_drives(Unlocked),
+        ),
+    ] {
+        assert!(!keeps_focus(Harness::new(before), button, after));
+    }
+
+    let mut without_hint = Harness::new(LockedFilled);
+    let DriveProbeState::Hardware(probe) = &mut without_hint.app.drives[0].probe else {
+        unreachable!();
+    };
+    probe.hint = None;
+    let after = build_preview_drives(NoLock);
+    assert!(!keeps_focus(without_hint, "Unlock Drive", after));
+}
+
+#[test]
+fn a_button_that_moves_keeps_the_focus() {
+    // A second drive adds a row above the buttons to choose the drive.
+    for button in ["Done", "Change Password", "Remove Password"] {
+        let two_drives = build_preview_drives(PreviewMode::UnlockedWarning);
+        assert_eq!(two_drives.len(), 2);
+        let gui = Harness::new(PreviewMode::Unlocked);
+        assert!(keeps_focus(gui, button, two_drives), "{button}");
     }
 }
 
