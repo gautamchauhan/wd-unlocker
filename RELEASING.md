@@ -12,7 +12,7 @@ A release's attestation vouches for its tarball to every user who runs `gh attes
 
 These settings have limits:
 
-- **The approval gate lives in the tagged commit's workflow file.** A tag runs the `release.yml` of the commit it points at, so a commit from before the gate was added (anything before v0.3.0's release commit) would attest and publish without approval. Check the commit before tagging it (step 4).
+- **The approval gate lives in the tagged commit's workflow file.** A tag runs the `release.yml` of the commit it points at, so a commit from before the gate was added (anything before v0.3.0's release commit) would attest and publish without approval. Check the commit before tagging it (step 4). The signing certificate records the environment, so an attestation made without approval is caught after publishing (step 5).
 - **Approval is the only check on an admin.** Admins bypass the tag ruleset, so before approving, confirm that the run is for the commit you tagged (step 4).
 - **Anyone with write access can create a GitHub Release for an existing tag.** Such a release has no attestation, so `gh attestation verify` rejects it, but it would use up the tag name and make the real publish job fail. Keep write access limited to admins.
 
@@ -68,7 +68,7 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo build --release --workspace
 scripts/check-helper-linkage.sh
-bash -n install.sh uninstall.sh
+printf '%s\0' install.sh uninstall.sh scripts/*.sh | xargs -0 -n1 bash -n
 ```
 
 Commit and open a PR referencing the tracking issue (`Fixes #<issue>`):
@@ -92,7 +92,7 @@ rm -rf dist
 scripts/package-release.sh X.Y.Z
 ```
 
-`scripts/package-release.sh` checks that `X.Y.Z` equals the `[workspace.package]` version in `Cargo.toml` and that `CHANGELOG.md` has a non-empty `## [X.Y.Z]` section, builds the release binaries for `x86_64-unknown-linux-gnu`, checks that `wd-unlocker-helper` links no GUI/D-Bus libraries, and packages `dist/wd-unlocker-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz` (both binaries, `install.sh`, `uninstall.sh`, `README.md`, `LICENSE`, `udev/`, and `assets/`). It writes `dist/SHA256SUMS` and `dist/release-notes.md` (the `CHANGELOG.md` section the workflow will publish as release notes), then smoke-checks the tarball exactly as users receive it: checksum, extraction into a fresh directory, the layout that `install.sh --prebuilt` expects, ELF binaries, `--help`, `wd-unlocker --version`, and helper linkage. It prints `Tarball smoke check passed` on success; on any failure it exits non-zero and removes `dist/`.
+`scripts/package-release.sh` checks that `X.Y.Z` equals the `[workspace.package]` version in `Cargo.toml` and that `CHANGELOG.md` has a non-empty `## [X.Y.Z]` section, builds the release binaries for `x86_64-unknown-linux-gnu`, checks that `wd-unlocker-helper` links no GUI/D-Bus libraries, and packages `dist/wd-unlocker-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz` (both binaries, `install.sh`, `uninstall.sh`, `README.md`, `LICENSE`, `udev/`, and `assets/`). It writes `dist/SHA256SUMS` and `dist/release-notes.md` (the `CHANGELOG.md` section the workflow will publish as release notes), then smoke-checks the tarball exactly as users receive it: checksum, extraction into a fresh directory, the layout that `install.sh --prebuilt` expects, ELF binaries, `--help`, `wd-unlocker --version`, helper linkage, and that neither binary embeds a home directory path (the build maps the builder's source paths to neutral names). It prints `Tarball smoke check passed` on success; on any failure it exits non-zero and removes `dist/`.
 
 The local `dist/` is only for checking. Never upload it; remove it when done:
 
@@ -100,7 +100,7 @@ The local `dist/` is only for checking. Never upload it; remove it when done:
 rm -rf dist
 ```
 
-The `Release` workflow also runs this dry run, without attesting or publishing anything, on pull requests that change `.github/workflows/release.yml`, `scripts/package-release.sh`, `Cargo.toml`, or `Cargo.lock`, so the release PR that bumps the version gets one too.
+The `Release` workflow also runs this dry run, without attesting or publishing anything, on pull requests that change `.github/workflows/release.yml`, a script in `scripts/`, `Cargo.toml`, `Cargo.lock`, or `CHANGELOG.md`, so every release PR gets one too.
 
 ## 4. Tag and Watch the Release Workflow
 
@@ -147,7 +147,7 @@ Approve within a day of the build job finishing: the publish job downloads the f
 
 ## 5. Verify the Published Release
 
-Download the published files into a fresh directory and verify them exactly as a user would, with both verification commands from `README.md` (through the GitHub API, and against the attached `.sigstore.json` bundle), and check that GitHub recorded the release as immutable (`gh release verify` fails for a release without GitHub's release attestation, which only immutable releases get). This needs GitHub CLI 2.102.0 or newer, logged in with `gh auth login`. Every step runs inside a `set -e` subshell, so any failure stops the block before `Published release verified` is printed:
+Download the published files into a fresh directory and verify them exactly as a user would, with both verification commands from `README.md` (through the GitHub API, and against the attached `.sigstore.json` bundle), and check that GitHub recorded the release as immutable (`gh release verify` fails for a release without GitHub's release attestation, which only immutable releases get). The last check reads the signing certificate's deployment environment (extension `1.3.6.1.4.1.57264.1.23`), which `gh attestation verify` doesn't check: it must be `release`, or the release was attested without going through the approval gate. This needs `jq`, `openssl`, and GitHub CLI 2.102.0 or newer, logged in with `gh auth login`. Every step runs inside a `set -e` subshell, so any failure stops the block before `Published release verified` is printed:
 
 ```bash
 VERSION=X.Y.Z
@@ -170,9 +170,15 @@ VERIFY_DIR="$(mktemp -d)"
     --signer-workflow gautamchauhan/wd-unlocker/.github/workflows/release.yml \
     --source-ref "refs/tags/v${VERSION}"
   sha256sum -c SHA256SUMS
+  jq -r .verificationMaterial.certificate.rawBytes "${PKG}.tar.gz.sigstore.json" | base64 -d > cert.der
+  openssl x509 -inform DER -in cert.der -noout -text > cert.txt
+  grep -A1 -F '1.3.6.1.4.1.57264.1.23:' cert.txt | grep -x ' *\.\.release' \
+    || { echo "The certificate does not name the release environment"; exit 1; }
   echo "Published release verified"
 )
+STATUS=$?
 rm -rf "$VERIFY_DIR"
+(exit "$STATUS")
 ```
 
 The release must list exactly the tarball, `SHA256SUMS`, and the `.sigstore.json` bundle, and its notes must match the `## [X.Y.Z]` section of `CHANGELOG.md`. Wrong notes or a wrong title can be fixed in place (`gh release edit vX.Y.Z --notes-file <file>`). If any other check fails, delete the release (`gh release delete vX.Y.Z`) and investigate. Because releases are immutable, the `vX.Y.Z` tag name can never be used again: publish the fix as a new patch version.

@@ -35,7 +35,7 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo build --release --workspace
 scripts/check-helper-linkage.sh
-bash -n install.sh uninstall.sh
+printf '%s\0' install.sh uninstall.sh scripts/*.sh | xargs -0 -n1 bash -n
 ```
 
 CI runs both `Rust (test, clippy, build)` and `Scripts & hygiene` (including `shellcheck`, udev rule invariant checks, and local-path checks) on every PR and push to `main`.
