@@ -32,6 +32,8 @@ struct Harness {
     app: WdUnlockerApp,
 }
 
+mod retries;
+
 impl Harness {
     fn new(preview: PreviewMode) -> Self {
         let ctx = egui::Context::default();

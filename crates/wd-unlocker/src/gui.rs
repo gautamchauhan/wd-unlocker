@@ -2,7 +2,7 @@ use std::fs::{self, File};
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
@@ -169,6 +169,20 @@ impl DriveEntry {
             DriveProbeState::SysfsFallback { setup_issue, .. } => setup_issue.as_ref(),
             _ => None,
         }
+    }
+
+    /// Whether this may only be the state of a drive scanned right after it was attached: it
+    /// could not be probed (yet), or it is unlocked but has no volume (yet). A missing helper
+    /// or capability is left out, as only an install fixes those.
+    fn may_not_be_ready(&self) -> bool {
+        let probe_may_succeed_later = matches!(
+            &self.probe,
+            DriveProbeState::SysfsFallback {
+                setup_issue: None | Some(SetupIssue::OpenDenied),
+                ..
+            }
+        );
+        probe_may_succeed_later || (self.is_unlocked() && self.volume.is_none())
     }
 }
 
@@ -360,6 +374,24 @@ enum WorkerMsg {
     },
 }
 
+/// The drives found by a scan, and their fingerprint from when it started.
+type ScanResult = (Vec<DriveEntry>, DriveFingerprint);
+
+/// Lets one thread at a time talk to a drive through the helper: a retry scan does not set
+/// `busy`, so an operation can start while it is probing. Only worker threads may wait for it.
+#[derive(Clone, Default)]
+struct HelperLock(Arc<Mutex<()>>);
+
+impl HelperLock {
+    /// `call` must not use the lock itself, nor wait for anything but the helper, which
+    /// `wd_core::ipc` stops if it takes too long.
+    fn run<T>(&self, call: impl FnOnce() -> T) -> T {
+        // The lock guards no data, so a thread that panicked while holding it broke nothing.
+        let _guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        call()
+    }
+}
+
 struct WdUnlockerApp {
     drives: Vec<DriveEntry>,
     selected_idx: usize,
@@ -397,6 +429,15 @@ struct WdUnlockerApp {
     hotplug_pending: Option<DriveFingerprint>,
     /// Drive fingerprint taken at the start of the last completed scan.
     scanned_fingerprint: Option<DriveFingerprint>,
+    /// The extra scans still to make for a drive that was not ready, and when to make the next
+    /// one if its delay has started (see `hotplug::decide_retry`).
+    retries: hotplug::Retries,
+    retry_due: Option<Instant>,
+    /// The `gen` of the retry whose scan is running (see `start_retry_scan`).
+    running_retry: Option<u64>,
+    helper: HelperLock,
+    /// `scan_drives`, except in tests, which must not touch real drives.
+    scan: Arc<dyn Fn() -> ScanResult + Send + Sync>,
 }
 
 impl Drop for WdUnlockerApp {
@@ -653,6 +694,71 @@ fn save_screenshot_png(path: &Path, image: &egui::ColorImage) -> Result<(), Stri
     Ok(())
 }
 
+fn probe_state(helper: &HelperLock, drive: &DetectedDrive) -> DriveProbeState {
+    match drive.sg_device.as_deref() {
+        Some(sg) => match helper.run(|| probe_drive(sg)) {
+            Ok(res) => DriveProbeState::Hardware(res),
+            Err(err) => {
+                let setup_issue = match err.kind {
+                    ErrorKind::HelperNotFound => Some(SetupIssue::HelperNotFound),
+                    ErrorKind::PermissionDeniedOpen => Some(SetupIssue::OpenDenied),
+                    ErrorKind::PermissionDeniedRawIo => Some(SetupIssue::RawIoDenied),
+                    _ => None,
+                };
+                DriveProbeState::SysfsFallback {
+                    likely_unlocked: drive.has_partitions,
+                    setup_issue,
+                }
+            }
+        },
+        None => DriveProbeState::NoSgDevice,
+    }
+}
+
+/// Find the attached WD drives, probe them, and look up their volumes.
+fn scan_drives(helper: &HelperLock) -> ScanResult {
+    // Taken before detection so any change after this point is still rescanned.
+    let fingerprint = wd_drive_fingerprint();
+    let detected = detect_wd_drives();
+    let mut entries: Vec<DriveEntry> = detected
+        .into_iter()
+        .map(|drive| {
+            let probe = probe_state(helper, &drive);
+            let is_hw_unlocked = matches!(
+                &probe,
+                DriveProbeState::Hardware(p)
+                    if matches!(p.status, SecurityStatus::Unlocked | SecurityStatus::NoLock)
+            );
+            let volume = if drive.has_partitions || is_hw_unlocked {
+                udisks::query_primary_volume(&drive.block_name)
+            } else {
+                None
+            };
+            DriveEntry {
+                drive,
+                probe,
+                volume,
+            }
+        })
+        .collect();
+
+    entries.sort_by(|a, b| {
+        let rank = |e: &DriveEntry| {
+            if e.is_locked() {
+                0u8
+            } else if e.is_blocked() {
+                1u8
+            } else {
+                2u8
+            }
+        };
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| a.drive.block_name.cmp(&b.drive.block_name))
+    });
+    (entries, fingerprint)
+}
+
 impl WdUnlockerApp {
     fn new(
         cc: &eframe::CreationContext<'_>,
@@ -745,6 +851,7 @@ impl WdUnlockerApp {
             initial_current_pw.replace_with("current-pass");
         }
 
+        let helper = HelperLock::default();
         let mut app = Self {
             drives: Vec::new(),
             selected_idx: 0,
@@ -779,6 +886,14 @@ impl WdUnlockerApp {
             settled_frames: 0,
             hotplug_pending: None,
             scanned_fingerprint: None,
+            retries: hotplug::Retries::default(),
+            retry_due: None,
+            running_retry: None,
+            scan: {
+                let helper = helper.clone();
+                Arc::new(move || scan_drives(&helper))
+            },
+            helper,
         };
 
         if let Some(mode) = opts.preview {
@@ -819,14 +934,19 @@ impl WdUnlockerApp {
         self.active_panel = ActivePanel::Main;
     }
 
+    /// Whether a rescan would disturb the user. A typed password counts too: a rescan sets
+    /// `busy`, which would make the password field read-only (dropping keystrokes) until the
+    /// scan finishes.
+    fn form_in_use(&self) -> bool {
+        self.active_panel != ActivePanel::Main || !self.password.is_empty()
+    }
+
     /// Refresh the drive list after a hotplug change once nothing would be disturbed by it.
     fn apply_pending_hotplug(&mut self, ctx: &egui::Context) {
         let Some(pending) = self.hotplug_pending.as_ref() else {
             return;
         };
-        // A typed password counts as a form in use: a rescan sets `busy`, which would make the
-        // password field read-only (dropping keystrokes) until the scan finishes.
-        let form_in_use = self.active_panel != ActivePanel::Main || !self.password.is_empty();
+        let form_in_use = self.form_in_use();
         let action = hotplug::decide(
             pending,
             self.scanned_fingerprint.as_ref(),
@@ -844,6 +964,63 @@ impl WdUnlockerApp {
         }
     }
 
+    /// Decide which retries to make after a completed scan. The delay of the next one starts now.
+    fn plan_retries(
+        &mut self,
+        was_retry: bool,
+        drives: &[DriveEntry],
+        fingerprint: &DriveFingerprint,
+    ) {
+        let unready: Vec<&str> = drives
+            .iter()
+            .filter(|entry| entry.may_not_be_ready())
+            .map(|entry| entry.drive.block_name.as_str())
+            .collect();
+        self.retries = if self.post_unlock_polls.is_empty() {
+            self.retries.after_scan(
+                was_retry,
+                self.scanned_fingerprint.as_ref(),
+                fingerprint,
+                &unready,
+            )
+        } else {
+            // These already scan again a few times.
+            hotplug::Retries::default()
+        };
+        self.retry_due = None;
+    }
+
+    fn run_due_retry(&mut self, ctx: &egui::Context) {
+        if self.running_retry.is_some() {
+            return;
+        }
+        let now = Instant::now();
+        match hotplug::decide_retry(
+            self.retries.next_delay(),
+            self.retry_due,
+            now,
+            self.busy,
+            self.form_in_use(),
+        ) {
+            hotplug::RetryAction::Idle | hotplug::RetryAction::Postpone => self.retry_due = None,
+            hotplug::RetryAction::WaitUntil(due) => {
+                self.retry_due = Some(due);
+                ctx.request_repaint_after(due - now);
+            }
+            hotplug::RetryAction::Scan => self.start_retry_scan(ctx),
+        }
+    }
+
+    /// Scan again in the background. Unlike `start_refresh` this does not set `busy`, so the
+    /// window does not flicker and the password field keeps accepting input. If the user starts
+    /// an operation or a form meanwhile, the result is dropped and the retry is made again.
+    fn start_retry_scan(&mut self, ctx: &egui::Context) {
+        self.retry_due = None;
+        self.retries = self.retries.after_start();
+        self.running_retry = Some(self.op_gen);
+        self.spawn_scan(ctx, false);
+    }
+
     fn start_refresh(&mut self, ctx: &egui::Context, clear_banner: bool) {
         if let Some(mode) = self.preview_mode {
             self.drives = build_preview_drives(mode);
@@ -854,7 +1031,6 @@ impl WdUnlockerApp {
         }
 
         self.op_gen = self.op_gen.wrapping_add(1);
-        let gen = self.op_gen;
         self.busy = true;
         self.busy_label = "Scanning for WD drives...".to_string();
         if clear_banner {
@@ -862,72 +1038,20 @@ impl WdUnlockerApp {
             self.post_unlock_polls.clear();
             self.hide_form_until_unlocked = false;
         }
+        self.spawn_scan(ctx, clear_banner);
+    }
 
+    /// Scan on a background thread, which reports with `WorkerMsg::Refreshed`.
+    fn spawn_scan(&self, ctx: &egui::Context, clear_banner: bool) {
+        let gen = self.op_gen;
         let tx = self.tx.clone();
         let ctx_clone = ctx.clone();
+        let scan = Arc::clone(&self.scan);
         std::thread::spawn(move || {
-            // Taken before detection so any change after this point is still rescanned.
-            let fingerprint = wd_drive_fingerprint();
-            let detected = detect_wd_drives();
-            let mut entries: Vec<DriveEntry> = detected
-                .into_iter()
-                .map(|drive| {
-                    let probe = match drive.sg_device.as_deref() {
-                        Some(sg) => match probe_drive(sg) {
-                            Ok(res) => DriveProbeState::Hardware(res),
-                            Err(err) => {
-                                let setup_issue = match err.kind {
-                                    ErrorKind::HelperNotFound => Some(SetupIssue::HelperNotFound),
-                                    ErrorKind::PermissionDeniedOpen => Some(SetupIssue::OpenDenied),
-                                    ErrorKind::PermissionDeniedRawIo => {
-                                        Some(SetupIssue::RawIoDenied)
-                                    }
-                                    _ => None,
-                                };
-                                DriveProbeState::SysfsFallback {
-                                    likely_unlocked: drive.has_partitions,
-                                    setup_issue,
-                                }
-                            }
-                        },
-                        None => DriveProbeState::NoSgDevice,
-                    };
-                    let is_hw_unlocked = matches!(
-                        &probe,
-                        DriveProbeState::Hardware(p)
-                            if matches!(p.status, SecurityStatus::Unlocked | SecurityStatus::NoLock)
-                    );
-                    let volume = if drive.has_partitions || is_hw_unlocked {
-                        udisks::query_primary_volume(&drive.block_name)
-                    } else {
-                        None
-                    };
-                    DriveEntry {
-                        drive,
-                        probe,
-                        volume,
-                    }
-                })
-                .collect();
-
-            entries.sort_by(|a, b| {
-                let rank = |e: &DriveEntry| {
-                    if e.is_locked() {
-                        0u8
-                    } else if e.is_blocked() {
-                        1u8
-                    } else {
-                        2u8
-                    }
-                };
-                rank(a)
-                    .cmp(&rank(b))
-                    .then_with(|| a.drive.block_name.cmp(&b.drive.block_name))
-            });
-
+            let (drives, fingerprint) = scan();
             let _ = tx.send(WorkerMsg::Refreshed {
                 gen,
-                drives: entries,
+                drives,
                 clear_banner,
                 fingerprint,
             });
@@ -966,13 +1090,16 @@ impl WdUnlockerApp {
         self.status_banner = None;
 
         let password = Zeroizing::new(self.password.as_str().to_string());
+        let helper = self.helper.clone();
         let tx = self.tx.clone();
         let ctx_clone = ctx.clone();
 
         std::thread::spawn(move || {
             let block_name = &drive.block_name;
-            let result = if_still_attached(is_still_attached, &drive, || {
-                unlock_drive(&sg_device, password)
+            let result = helper.run(|| {
+                if_still_attached(is_still_attached, &drive, || {
+                    unlock_drive(&sg_device, password)
+                })
             });
             let rescan_warning = match &result {
                 Ok(UnlockOutcome::Unlocked) => udisks::rescan_after_unlock(block_name).err(),
@@ -1041,11 +1168,14 @@ impl WdUnlockerApp {
         self.status_banner = None;
 
         let new_password = Zeroizing::new(self.new_password.as_str().to_string());
+        let helper = self.helper.clone();
         let tx = self.tx.clone();
         let ctx_clone = ctx.clone();
         std::thread::spawn(move || {
-            let result = if_still_attached(is_still_attached, &drive, || {
-                set_drive_password(&sg_device, new_password, normalized_hint)
+            let result = helper.run(|| {
+                if_still_attached(is_still_attached, &drive, || {
+                    set_drive_password(&sg_device, new_password, normalized_hint)
+                })
             });
             let _ = tx.send(WorkerMsg::SetPasswordFinished { gen, result });
             ctx_clone.request_repaint();
@@ -1119,11 +1249,14 @@ impl WdUnlockerApp {
 
         let current_password = Zeroizing::new(self.current_password.as_str().to_string());
         let new_password = Zeroizing::new(self.new_password.as_str().to_string());
+        let helper = self.helper.clone();
         let tx = self.tx.clone();
         let ctx_clone = ctx.clone();
         std::thread::spawn(move || {
-            let result = if_still_attached(is_still_attached, &drive, || {
-                change_drive_password(&sg_device, current_password, new_password, hint_update)
+            let result = helper.run(|| {
+                if_still_attached(is_still_attached, &drive, || {
+                    change_drive_password(&sg_device, current_password, new_password, hint_update)
+                })
             });
             let _ = tx.send(WorkerMsg::ChangePasswordFinished { gen, result });
             ctx_clone.request_repaint();
@@ -1170,11 +1303,14 @@ impl WdUnlockerApp {
         self.status_banner = None;
 
         let current_password = Zeroizing::new(self.current_password.as_str().to_string());
+        let helper = self.helper.clone();
         let tx = self.tx.clone();
         let ctx_clone = ctx.clone();
         std::thread::spawn(move || {
-            let result = if_still_attached(is_still_attached, &drive, || {
-                disable_drive_password(&sg_device, current_password)
+            let result = helper.run(|| {
+                if_still_attached(is_still_attached, &drive, || {
+                    disable_drive_password(&sg_device, current_password)
+                })
             });
             let _ = tx.send(WorkerMsg::DisablePasswordFinished { gen, result });
             ctx_clone.request_repaint();
@@ -1259,9 +1395,21 @@ impl WdUnlockerApp {
                     clear_banner,
                     fingerprint,
                 } => {
+                    let was_retry = self.running_retry == Some(gen);
+                    if was_retry {
+                        self.running_retry = None;
+                    }
                     if gen != self.op_gen {
                         continue;
                     }
+                    if was_retry && self.form_in_use() {
+                        // The user started typing during the scan: leave the form alone.
+                        continue;
+                    }
+                    // A retry leaves the focus alone if the password field was already there.
+                    let focus_password =
+                        !was_retry || !self.selected_drive().is_some_and(DriveEntry::is_locked);
+                    self.plan_retries(was_retry, &drives, &fingerprint);
                     self.scanned_fingerprint = Some(fingerprint);
                     self.busy = false;
                     self.busy_label.clear();
@@ -1308,7 +1456,7 @@ impl WdUnlockerApp {
                             self.hide_form_until_unlocked = false;
                         }
                         Some((_, _, true, _)) => {
-                            if !self.hide_form_until_unlocked {
+                            if !self.hide_form_until_unlocked && focus_password {
                                 self.focus_password_next_frame = true;
                             }
                         }
@@ -2635,6 +2783,7 @@ impl eframe::App for WdUnlockerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.process_messages(ctx);
         self.apply_pending_hotplug(ctx);
+        self.run_due_retry(ctx);
 
         let dark_mode = match self.theme_override {
             Some(ThemeOverride::Dark) => true,
