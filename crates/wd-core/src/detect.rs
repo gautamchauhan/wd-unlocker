@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::sg::validate_sg_path;
 use crate::text::sanitize_for_display;
 
 pub const SUPPORTED_MODEL_PREFIXES: &[&str] = &["My Passport", "My Book"];
@@ -82,8 +83,8 @@ fn find_usb_device_dir(device_dir: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-fn read_attach_id(block_dir: &Path, usb_dir: Option<&Path>) -> Option<String> {
-    if let Some(diskseq) = read_trimmed(&block_dir.join("diskseq")) {
+fn read_attach_id(block_dir: Option<&Path>, usb_dir: Option<&Path>) -> Option<String> {
+    if let Some(diskseq) = block_dir.and_then(|dir| read_trimmed(&dir.join("diskseq"))) {
         return Some(diskseq);
     }
     // The kernel numbers the devices on a bus round-robin, so a reattached drive gets a new one.
@@ -147,7 +148,7 @@ pub fn detect_wd_drives_in(sys_root: &Path) -> Vec<DetectedDrive> {
         let usb_vid = usb_attr("idVendor");
         let usb_pid = usb_attr("idProduct");
         let serial = usb_attr("serial").filter(|s| !s.is_empty());
-        let attach_id = read_attach_id(&block_dir, usb_dir.as_deref());
+        let attach_id = read_attach_id(Some(&block_dir), usb_dir.as_deref());
         let has_partitions = has_readable_partition_table(&block_dir, &name);
 
         drives.push(DetectedDrive {
@@ -183,6 +184,42 @@ pub fn is_still_attached_in(sys_root: &Path, drive: &DetectedDrive) -> bool {
     detect_wd_drives_in(sys_root)
         .iter()
         .any(|now| now.is_same_attachment(drive) && now.sg_device == drive.sg_device)
+}
+
+/// [`DetectedDrive::attach_id`] of the disk behind a `/dev/sg*` node, which need not be one that
+/// [`detect_wd_drives`] lists. Only reads sysfs.
+pub fn sg_attach_id(sg_device: &str) -> Option<String> {
+    sg_attach_id_in(Path::new("/sys"), sg_device)
+}
+
+pub fn sg_attach_id_in(sys_root: &Path, sg_device: &str) -> Option<String> {
+    let (sg_name, _) = validate_sg_path(sg_device).ok()?;
+    let device_dir = sg_device_dir(sys_root, &sg_name);
+    let usb_dir = find_usb_device_dir(&device_dir);
+    let block_dir = find_block_for_sg_in(sys_root, &sg_name)
+        .map(|block_name| device_dir.join("block").join(block_name));
+    read_attach_id(block_dir.as_deref(), usb_dir.as_deref())
+}
+
+/// The block device name (`sdX`) of the disk behind the `/dev/sg*` node named `sg_name`.
+pub fn find_block_for_sg(sg_name: &str) -> Option<String> {
+    find_block_for_sg_in(Path::new("/sys"), sg_name)
+}
+
+fn find_block_for_sg_in(sys_root: &Path, sg_name: &str) -> Option<String> {
+    let entries = fs::read_dir(sg_device_dir(sys_root, sg_name).join("block")).ok()?;
+    entries
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.starts_with("sd"))
+        .min()
+}
+
+fn sg_device_dir(sys_root: &Path, sg_name: &str) -> PathBuf {
+    sys_root
+        .join("class/scsi_generic")
+        .join(sg_name)
+        .join("device")
 }
 
 /// Identity of the currently attached WD drives, for detecting hotplug changes cheaply
@@ -502,6 +539,32 @@ mod tests {
 
         fs::remove_dir_all(sys.join("block/sdb")).unwrap();
         assert!(!is_still_attached_in(&sys, &drive));
+
+        fs::remove_dir_all(&sys).unwrap();
+    }
+
+    #[test]
+    fn attach_id_of_an_sg_node_matches_the_detected_drive() {
+        let sys = make_temp_sysfs("sg_attach_id");
+        create_mock_usb_block(&sys, "2", "5");
+        let scsi_dir = sys.join("devices/usb2/2-5/2-5:1.0/host6/target6:0:0/6:0:0:0");
+        let sg_class_dir = sys.join("class/scsi_generic/sg1");
+        fs::create_dir_all(&sg_class_dir).unwrap();
+        std::os::unix::fs::symlink(&scsi_dir, sg_class_dir.join("device")).unwrap();
+        let sg_attach_id = || sg_attach_id_in(&sys, "/dev/sg1");
+
+        // No block device yet, as when the 'sd' driver is still starting the disk.
+        assert_eq!(sg_attach_id().as_deref(), Some("usb-2-5"));
+
+        std::os::unix::fs::symlink(sys.join("block"), scsi_dir.join("block")).unwrap();
+        assert_eq!(sg_attach_id(), detect_wd_drives_in(&sys)[0].attach_id);
+
+        fs::write(sys.join("block/sdb/diskseq"), "7\n").unwrap();
+        assert_eq!(sg_attach_id().as_deref(), Some("7"));
+        assert_eq!(sg_attach_id(), detect_wd_drives_in(&sys)[0].attach_id);
+
+        assert_eq!(sg_attach_id_in(&sys, "/dev/sg2"), None);
+        assert_eq!(sg_attach_id_in(&sys, "/dev/sg1/../sg1"), None);
 
         fs::remove_dir_all(&sys).unwrap();
     }
