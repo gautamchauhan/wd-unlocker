@@ -415,7 +415,7 @@ mod tests {
 
     #[test]
     fn only_ascii_spaces_separate_the_fields_of_a_mount() {
-        // The kernel escapes ASCII whitespace in a path, but not other spaces.
+        // The kernel escapes space, tab, newline, and backslash in a path, but no other whitespace.
         let mounts = "/dev/sdb1 /media/user/My\u{3000}Photos\u{a0}2020 exfat rw 0 0\n";
         assert_eq!(
             find_mount_in(mounts.as_bytes(), "/dev/sdb1").as_deref(),
