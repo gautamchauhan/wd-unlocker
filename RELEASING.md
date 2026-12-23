@@ -100,7 +100,7 @@ The local `dist/` is only for checking. Never upload it; remove it when done:
 rm -rf dist
 ```
 
-The `Release` workflow also runs this dry run, without attesting or publishing anything, on pull requests that change `.github/workflows/release.yml`, `scripts/package-release.sh`, `Cargo.toml`, or `Cargo.lock`, so the release PR that bumps the version gets one too.
+The `Release` workflow also runs this dry run, without attesting or publishing anything, on pull requests that change `.github/workflows/release.yml`, a script in `scripts/`, `Cargo.toml`, `Cargo.lock`, or `CHANGELOG.md`, so every release PR gets one too.
 
 ## 4. Tag and Watch the Release Workflow
 
