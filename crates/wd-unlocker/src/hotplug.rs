@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use wd_core::detect::{wd_drive_fingerprint, DriveFingerprint};
+use wd_core::detect::{wd_drive_fingerprint, DetectedDrive, DriveFingerprint};
 
 /// How often the attached-drive fingerprint is polled. Polling only reads a few sysfs
 /// attributes per disk; drives are probed through the helper only after a change.
@@ -40,14 +40,6 @@ fn spawn_watcher_with(
         })
 }
 
-/// Block devices (`/dev/sdX`) present in a fingerprint.
-pub fn block_devices(fingerprint: &DriveFingerprint) -> Vec<String> {
-    fingerprint
-        .iter()
-        .map(|(name, ..)| format!("/dev/{name}"))
-        .collect()
-}
-
 /// What to do with a pending hotplug change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -63,14 +55,14 @@ pub enum Action {
 /// at the start of the last completed scan (`scanned`).
 ///
 /// A rescan never interrupts a running operation (`busy`), nor a form in use (`form_in_use`:
-/// an open password panel or a password being typed) unless that form's drive
-/// (`selected_block_device`) was removed.
+/// an open password panel or a password being typed) unless that form's drive (`selected`) was
+/// removed, or replaced by another drive under the same `/dev/sdX` name.
 pub fn decide(
     pending: &DriveFingerprint,
     scanned: Option<&DriveFingerprint>,
     busy: bool,
     form_in_use: bool,
-    selected_block_device: Option<&str>,
+    selected: Option<&DetectedDrive>,
 ) -> Action {
     if scanned == Some(pending) {
         return Action::Discard;
@@ -81,8 +73,10 @@ pub fn decide(
     if !form_in_use {
         return Action::Refresh;
     }
-    let selected_removed = match selected_block_device {
-        Some(device) => !block_devices(pending).iter().any(|p| p == device),
+    let selected_removed = match selected {
+        Some(drive) => !pending.iter().any(|(name, attach_id, ..)| {
+            *name == drive.block_name && *attach_id == drive.attach_id
+        }),
         None => true,
     };
     if selected_removed {
@@ -96,8 +90,19 @@ pub fn decide(
 mod tests {
     use super::*;
 
-    fn present(devices: &[&str]) -> Vec<String> {
-        devices.iter().map(|d| d.to_string()).collect()
+    fn drive(name: &str, attach_id: Option<&str>) -> DetectedDrive {
+        DetectedDrive {
+            block_device: format!("/dev/{name}"),
+            block_name: name.to_string(),
+            sg_device: Some("/dev/sg1".to_string()),
+            model: "My Passport 25E2".to_string(),
+            serial: None,
+            size_sectors: 3_906_963_456,
+            usb_vid: None,
+            usb_pid: None,
+            has_partitions: false,
+            attach_id: attach_id.map(str::to_string),
+        }
     }
 
     fn entry(
@@ -119,7 +124,7 @@ mod tests {
         let fp = vec![entry("sdb", "7", Some("/dev/sg1"), true)];
         // Even while busy (e.g. a later operation runs), an already-scanned state is dropped.
         assert_eq!(
-            decide(&fp, Some(&fp), true, true, Some("/dev/sdb")),
+            decide(&fp, Some(&fp), true, true, Some(&drive("sdb", Some("7")))),
             Action::Discard
         );
         assert_eq!(decide(&fp, Some(&fp), false, false, None), Action::Discard);
@@ -130,7 +135,13 @@ mod tests {
         let fp = vec![entry("sdb", "7", None, false)];
         assert_eq!(decide(&fp, None, true, false, None), Action::Wait);
         assert_eq!(
-            decide(&vec![], Some(&fp), true, true, Some("/dev/sdb")),
+            decide(
+                &vec![],
+                Some(&fp),
+                true,
+                true,
+                Some(&drive("sdb", Some("7")))
+            ),
             Action::Wait
         );
     }
@@ -140,7 +151,13 @@ mod tests {
         let fp = vec![entry("sdb", "7", None, false)];
         assert_eq!(decide(&fp, None, false, false, None), Action::Refresh);
         assert_eq!(
-            decide(&vec![], Some(&fp), false, false, Some("/dev/sdb")),
+            decide(
+                &vec![],
+                Some(&fp),
+                false,
+                false,
+                Some(&drive("sdb", Some("7")))
+            ),
             Action::Refresh
         );
     }
@@ -153,14 +170,51 @@ mod tests {
         ];
         let only_c = vec![entry("sdc", "9", Some("/dev/sg2"), false)];
         assert_eq!(
-            decide(&both, None, false, true, Some("/dev/sdb")),
+            decide(&both, None, false, true, Some(&drive("sdb", Some("7")))),
             Action::Wait
         );
         assert_eq!(
-            decide(&only_c, None, false, true, Some("/dev/sdb")),
+            decide(&only_c, None, false, true, Some(&drive("sdb", Some("7")))),
             Action::Refresh
         );
         assert_eq!(decide(&both, None, false, true, None), Action::Refresh);
+    }
+
+    #[test]
+    fn decide_refreshes_when_another_drive_replaced_the_form_drive() {
+        let selected = drive("sdb", Some("7"));
+        let scanned = vec![entry("sdb", "7", Some("/dev/sg1"), true)];
+        let replaced = vec![entry("sdb", "8", Some("/dev/sg1"), true)];
+        assert_eq!(
+            decide(&replaced, Some(&scanned), false, true, Some(&selected)),
+            Action::Refresh
+        );
+        // A running operation is still not interrupted.
+        assert_eq!(
+            decide(&replaced, Some(&scanned), true, true, Some(&selected)),
+            Action::Wait
+        );
+        // The same drive changing in other ways leaves the form open.
+        let partitions_gone = vec![entry("sdb", "7", Some("/dev/sg1"), false)];
+        assert_eq!(
+            decide(
+                &partitions_gone,
+                Some(&scanned),
+                false,
+                true,
+                Some(&selected)
+            ),
+            Action::Wait
+        );
+    }
+
+    #[test]
+    fn decide_does_not_mistake_a_missing_identity_for_a_replaced_drive() {
+        let pending = vec![("sdb".to_string(), None, None, false)];
+        assert_eq!(
+            decide(&pending, None, false, true, Some(&drive("sdb", None))),
+            Action::Wait
+        );
     }
 
     #[test]
@@ -202,17 +256,5 @@ mod tests {
         handle.join().unwrap();
 
         assert_eq!(*seen.lock().unwrap(), expected);
-    }
-
-    #[test]
-    fn block_devices_maps_fingerprint_names() {
-        let fingerprint: DriveFingerprint = vec![
-            entry("sdb", "7", Some("/dev/sg1"), false),
-            ("sdc".into(), None, None, true),
-        ];
-        assert_eq!(
-            block_devices(&fingerprint),
-            present(&["/dev/sdb", "/dev/sdc"])
-        );
     }
 }
