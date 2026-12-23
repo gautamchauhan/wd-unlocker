@@ -112,6 +112,56 @@ fn a_scan_clears_the_typed_password_only_if_another_drive_took_the_device_name()
 }
 
 #[test]
+fn password_operations_do_not_start_once_their_drive_is_gone() {
+    type Start = fn(&mut WdUnlockerApp, &egui::Context);
+    let operations: [(PreviewMode, Start); 4] = [
+        (PreviewMode::LockedFilled, WdUnlockerApp::start_unlock),
+        (PreviewMode::SetPassword, WdUnlockerApp::start_set_password),
+        (
+            PreviewMode::ChangePassword,
+            WdUnlockerApp::start_change_password,
+        ),
+        (
+            PreviewMode::DisablePassword,
+            WdUnlockerApp::start_disable_password,
+        ),
+    ];
+    for (preview, start) in operations {
+        let mut gui = Harness::new(preview);
+        gui.app.is_still_attached = |_| false;
+        // Not a valid device path, so the helper refuses it should an operation start anyway.
+        gui.app.drives[0].drive.sg_device = Some("/dev/sg-none".to_string());
+
+        // Preview mode turns operations off, so leave it to start one. It is on again when the
+        // result arrives, or the rescan that follows would look for real drives.
+        gui.app.preview_mode = None;
+        start(&mut gui.app, &gui.ctx);
+        gui.app.preview_mode = Some(preview);
+        assert!(gui.app.busy, "{preview:?}: the operation was not submitted");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while gui.app.busy {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{preview:?}: no result"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            gui.frame(vec![]);
+        }
+
+        let message = "The drive was disconnected or replaced, so the password was not sent.";
+        assert_eq!(
+            gui.app.status_banner,
+            Some((StatusTone::Error, message.to_string())),
+            "{preview:?}"
+        );
+        assert_eq!(gui.app.active_panel, super::ActivePanel::Main);
+        assert!(gui.app.password.is_empty());
+        assert!(gui.app.current_password.is_empty());
+        assert!(gui.app.new_password.is_empty());
+    }
+}
+
+#[test]
 fn gui_password_fields_leave_no_secret_fragments_in_freed_memory() {
     let _armed = arm_scanner();
     let baseline = leaks();

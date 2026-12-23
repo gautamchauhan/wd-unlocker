@@ -372,6 +372,8 @@ struct WdUnlockerApp {
     busy_label: String,
     post_unlock_polls: Vec<Instant>,
     op_gen: u64,
+    /// `wd_core::detect::is_still_attached`, except in tests, which have no real drive.
+    is_still_attached: fn(&DetectedDrive) -> bool,
     tx: Sender<WorkerMsg>,
     rx: Receiver<WorkerMsg>,
     _instance_guard: Option<SingleInstanceGuard>,
@@ -601,6 +603,7 @@ fn build_preview_drives(mode: PreviewMode) -> Vec<DriveEntry> {
 /// The hotplug watcher only polls, so a password can be submitted before it notices that
 /// another drive now has the same `/dev/sg*` node.
 fn if_still_attached<T>(
+    is_still_attached: fn(&DetectedDrive) -> bool,
     drive: &DetectedDrive,
     op: impl FnOnce() -> Result<T, HelperError>,
 ) -> Result<T, HelperError> {
@@ -754,6 +757,7 @@ impl WdUnlockerApp {
             busy_label: String::new(),
             post_unlock_polls: Vec::new(),
             op_gen: 0,
+            is_still_attached,
             tx,
             rx,
             _instance_guard: guard,
@@ -942,6 +946,7 @@ impl WdUnlockerApp {
             return;
         };
         let drive = entry.drive.clone();
+        let is_still_attached = self.is_still_attached;
 
         self.op_gen = self.op_gen.wrapping_add(1);
         let gen = self.op_gen;
@@ -956,7 +961,9 @@ impl WdUnlockerApp {
 
         std::thread::spawn(move || {
             let block_name = &drive.block_name;
-            let result = if_still_attached(&drive, || unlock_drive(&sg_device, password));
+            let result = if_still_attached(is_still_attached, &drive, || {
+                unlock_drive(&sg_device, password)
+            });
             let rescan_warning = match &result {
                 Ok(UnlockOutcome::Unlocked) => udisks::rescan_after_unlock(block_name).err(),
                 Ok(UnlockOutcome::AlreadyUnlocked) if !udisks::has_sysfs_partitions(block_name) => {
@@ -1014,6 +1021,7 @@ impl WdUnlockerApp {
             return;
         };
         let drive = entry.drive.clone();
+        let is_still_attached = self.is_still_attached;
 
         self.op_gen = self.op_gen.wrapping_add(1);
         let gen = self.op_gen;
@@ -1026,7 +1034,7 @@ impl WdUnlockerApp {
         let tx = self.tx.clone();
         let ctx_clone = ctx.clone();
         std::thread::spawn(move || {
-            let result = if_still_attached(&drive, || {
+            let result = if_still_attached(is_still_attached, &drive, || {
                 set_drive_password(&sg_device, new_password, normalized_hint)
             });
             let _ = tx.send(WorkerMsg::SetPasswordFinished { gen, result });
@@ -1090,6 +1098,7 @@ impl WdUnlockerApp {
             return;
         };
         let drive = entry.drive.clone();
+        let is_still_attached = self.is_still_attached;
 
         self.op_gen = self.op_gen.wrapping_add(1);
         let gen = self.op_gen;
@@ -1103,7 +1112,7 @@ impl WdUnlockerApp {
         let tx = self.tx.clone();
         let ctx_clone = ctx.clone();
         std::thread::spawn(move || {
-            let result = if_still_attached(&drive, || {
+            let result = if_still_attached(is_still_attached, &drive, || {
                 change_drive_password(&sg_device, current_password, new_password, hint_update)
             });
             let _ = tx.send(WorkerMsg::ChangePasswordFinished { gen, result });
@@ -1141,6 +1150,7 @@ impl WdUnlockerApp {
             return;
         };
         let drive = entry.drive.clone();
+        let is_still_attached = self.is_still_attached;
 
         self.op_gen = self.op_gen.wrapping_add(1);
         let gen = self.op_gen;
@@ -1153,7 +1163,7 @@ impl WdUnlockerApp {
         let tx = self.tx.clone();
         let ctx_clone = ctx.clone();
         std::thread::spawn(move || {
-            let result = if_still_attached(&drive, || {
+            let result = if_still_attached(is_still_attached, &drive, || {
                 disable_drive_password(&sg_device, current_password)
             });
             let _ = tx.send(WorkerMsg::DisablePasswordFinished { gen, result });
@@ -4726,16 +4736,6 @@ mod tests {
                 .iter()
                 .all(|section| section.format.font_id == bold_font(12.0)));
         }
-    }
-
-    #[test]
-    fn password_operations_do_not_run_on_a_drive_that_is_gone() {
-        // Not a possible block device name, so never attached on the machine running the test.
-        let mut drive = build_preview_drives(PreviewMode::Locked).remove(0).drive;
-        drive.block_name = "wd-unlocker-test".to_string();
-        let result: Result<(), HelperError> =
-            if_still_attached(&drive, || panic!("the operation must not run"));
-        assert_eq!(result.unwrap_err().kind, ErrorKind::DeviceNotFound);
     }
 
     fn in_frame<R>(f: impl FnOnce(&egui::Context) -> R) -> R {
