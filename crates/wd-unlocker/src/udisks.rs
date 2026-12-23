@@ -1,19 +1,47 @@
 use std::collections::HashMap;
+use std::fmt::Display;
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
+use wd_core::text::sanitize_for_display;
 use zbus::blocking::Connection;
 use zbus::zvariant::{OwnedValue, Value};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VolumeInfo {
     pub part_name: String,
+    /// Only for display: sanitized, so it can differ from the filesystem's real label.
     pub label: Option<String>,
     pub fs_type: Option<String>,
+    /// The real path, not sanitized: sanitize a copy before showing it.
     pub mount_point: Option<String>,
+}
+
+impl VolumeInfo {
+    fn new(
+        part_name: &str,
+        label: Option<String>,
+        fs_type: Option<String>,
+        mount_point: Option<String>,
+    ) -> Self {
+        Self {
+            part_name: part_name.to_string(),
+            label: label.as_deref().map(sanitize_for_display),
+            fs_type,
+            mount_point,
+        }
+    }
+}
+
+/// UDisks2 error text for display. It can quote the mount point, which is named after the
+/// volume label, and the output of a mount helper, which can span several lines.
+fn display_error(err: impl Display) -> String {
+    let text = err.to_string().replace('\t', " ");
+    let lines: Vec<String> = text.lines().map(sanitize_for_display).collect();
+    lines.join("\n")
 }
 
 pub fn validate_block_name(block_name: &str) -> Result<(), String> {
@@ -47,7 +75,10 @@ pub fn rescan_block_device(block_name: &str) -> Result<(), String> {
         "Rescan",
         &(options,),
     )
-    .map_err(|e| format!("UDisks2 Block.Rescan failed for /dev/{block_name}: {e}"))?;
+    .map_err(|e| {
+        let e = display_error(e);
+        format!("UDisks2 Block.Rescan failed for /dev/{block_name}: {e}")
+    })?;
     Ok(())
 }
 
@@ -227,12 +258,7 @@ fn query_single_volume(conn: &Connection, target_name: &str) -> Option<(VolumeIn
     let preferred = !hint_ignore && !is_efi;
 
     Some((
-        VolumeInfo {
-            part_name: target_name.to_string(),
-            label,
-            fs_type,
-            mount_point,
-        },
+        VolumeInfo::new(target_name, label, fs_type, mount_point),
         preferred,
     ))
 }
@@ -299,6 +325,7 @@ pub fn mount_and_get_path(part_name: &str) -> Result<String, String> {
             if let Some(existing) = find_mount_in_proc(&dev_path) {
                 return Ok(existing);
             }
+            let err = display_error(err);
             Err(format!(
                 "UDisks2 Filesystem.Mount failed for /dev/{part_name}: {err}"
             ))
@@ -325,6 +352,27 @@ pub fn open_in_files(mount_path: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn volume_info_sanitizes_the_label_but_keeps_the_real_mount_point() {
+        let mount_point = "/media/user/Photos\u{202e}gnp\u{1b}";
+        let vol = VolumeInfo::new(
+            "sda1",
+            Some("Photos\u{202e}gnp\u{1b}".to_string()),
+            None,
+            Some(mount_point.to_string()),
+        );
+        assert_eq!(vol.label.as_deref(), Some("Photos\u{fffd}gnp\u{fffd}"));
+        assert_eq!(vol.mount_point.as_deref(), Some(mount_point));
+    }
+
+    #[test]
+    fn display_error_replaces_unsafe_characters_but_keeps_lines() {
+        assert_eq!(
+            display_error("Error at /media/user/A\u{1b}[2J\u{202e}B:\texit 14:\nunclean\n"),
+            "Error at /media/user/A\u{fffd}[2J\u{fffd}B: exit 14:\nunclean"
+        );
+    }
 
     #[test]
     fn validate_and_build_udisks_object_path() {

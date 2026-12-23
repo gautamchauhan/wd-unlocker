@@ -90,6 +90,9 @@ const NEW_PW_INPUT_ID_KEY: &str = "wd_unlocker_new_password_input";
 const CONFIRM_PW_INPUT_ID_KEY: &str = "wd_unlocker_confirm_password_input";
 const HINT_INPUT_ID_KEY: &str = "wd_unlocker_hint_input";
 
+/// Shown next to the title of a hint field whose text [`hint_has_unsafe_chars`].
+const UNSAFE_HINT_MESSAGE: &str = "Invisible or control character";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum ActivePanel {
     #[default]
@@ -3225,7 +3228,7 @@ impl eframe::App for WdUnlockerApp {
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         ui.label(
-                                            RichText::new("Invalid character")
+                                            RichText::new(UNSAFE_HINT_MESSAGE)
                                                 .font(bold_font(11.0))
                                                 .color(palette.error),
                                         );
@@ -3582,7 +3585,7 @@ impl eframe::App for WdUnlockerApp {
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         ui.label(
-                                            RichText::new("Invalid character")
+                                            RichText::new(UNSAFE_HINT_MESSAGE)
                                                 .font(bold_font(11.0))
                                                 .color(palette.error),
                                         );
