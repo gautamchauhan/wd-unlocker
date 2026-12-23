@@ -6,12 +6,16 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use serde::Serialize;
-use wd_core::detect::{detect_wd_drives, find_block_for_sg, sg_attach_id, DetectedDrive};
+#[cfg(not(test))]
+use wd_core::detect::sg_attach_id;
+use wd_core::detect::{detect_wd_drives, find_block_for_sg, DetectedDrive};
 use wd_core::format_size;
+#[cfg(not(test))]
 use wd_core::ipc::{
-    change_drive_password, disable_drive_password, probe_drive, set_drive_password, unlock_drive,
-    ErrorKind, HelperError, ProbeResult, UnbufferedStdin, MAX_PASSWORD_BYTES,
+    change_drive_password, disable_drive_password, set_drive_password, unlock_drive,
+    UnbufferedStdin,
 };
+use wd_core::ipc::{probe_drive, ErrorKind, HelperError, ProbeResult, MAX_PASSWORD_BYTES};
 use wd_core::protocol::{
     normalize_and_validate_hint, ChangePasswordOutcome, DisablePasswordOutcome, HintUpdate,
     SecurityStatus, SetPasswordOutcome, UnlockOutcome,
@@ -20,6 +24,14 @@ use wd_core::sg::validate_sg_path;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::udisks;
+#[cfg(test)]
+use command_tests::fake::{
+    change_drive_password, disable_drive_password, set_drive_password, sg_attach_id, unlock_drive,
+    UnbufferedStdin,
+};
+
+#[cfg(test)]
+mod command_tests;
 
 // Async-signal-safe storage for restoring terminal ECHO if Ctrl+C (SIGINT) or SIGTERM
 // interrupts interactive password entry.
@@ -48,15 +60,12 @@ struct TargetDevice {
     block_name: Option<String>,
     /// Which drive had the `sg_device` name when it was chosen.
     attach_id: Option<String>,
-    /// `sg_attach_id`, except in tests, which have no real drive.
-    read_attach_id: fn(&str) -> Option<String>,
 }
 
 impl TargetDevice {
     fn new(sg_device: String, block_name: Option<String>) -> Self {
         Self {
             attach_id: sg_attach_id(&sg_device),
-            read_attach_id: sg_attach_id,
             sg_device,
             block_name,
         }
@@ -72,7 +81,7 @@ impl TargetDevice {
         let device = &self.sg_device;
         let message = match &self.attach_id {
             None => format!("{device} is not a connected USB drive, so the password was not sent."),
-            chosen if (self.read_attach_id)(device) == *chosen => return op(device),
+            chosen if sg_attach_id(device) == *chosen => return op(device),
             Some(_) => format!(
                 "The drive at {device} changed while waiting for the password, so the password was not sent. Check that the right drive is connected and run the command again."
             ),
@@ -1430,43 +1439,6 @@ mod tests {
 
         let mut cur_two_cr_over = Cursor::new(format!("{exact}\n{exact}\r").into_bytes());
         assert!(read_two_passwords_from_reader(&mut cur_two_cr_over).is_err());
-    }
-
-    #[test]
-    fn a_password_is_only_sent_while_the_chosen_drive_is_attached() {
-        let send = |chosen: Option<&str>, read_attach_id: fn(&str) -> Option<String>| {
-            let target = TargetDevice {
-                sg_device: "/dev/sg1".to_string(),
-                block_name: None,
-                attach_id: chosen.map(str::to_string),
-                read_attach_id,
-            };
-            let mut sent_to = None;
-            let result = target.send_password(|sg| {
-                sent_to = Some(sg.to_string());
-                Ok(())
-            });
-            (result, sent_to)
-        };
-        let same_drive = |sg: &str| (sg == "/dev/sg1").then(|| "7".to_string());
-
-        let (result, sent_to) = send(Some("7"), same_drive);
-        assert!(result.is_ok());
-        assert_eq!(sent_to.as_deref(), Some("/dev/sg1"));
-
-        for (chosen, now, reason) in [
-            (Some("6"), same_drive as fn(&str) -> _, "changed while"),
-            (Some("7"), |_| None, "changed while"),
-            (None, |_| None, "not a connected USB drive"),
-            (None, same_drive, "not a connected USB drive"),
-        ] {
-            let (result, sent_to) = send(chosen, now);
-            let err = result.unwrap_err();
-            assert_eq!(err.kind, ErrorKind::DeviceNotFound);
-            assert!(err.message.contains(reason), "{err:?}");
-            assert!(err.message.contains("password was not sent"), "{err:?}");
-            assert_eq!(sent_to, None);
-        }
     }
 
     struct OneByteReader<'a>(&'a [u8]);
