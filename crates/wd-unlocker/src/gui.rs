@@ -4907,17 +4907,22 @@ mod tests {
     fn open_in_files_label_omits_the_volume_label_when_there_is_no_room_for_it() {
         in_frame(|ctx| {
             let font = test_button_font();
-            let short_w = text_width(ctx, "Open in Files", font.clone());
-            // Room for `Open in Files` and nothing else.
-            let open_w = short_w + 1.0 + (100.0 - action_button_text_width(100.0, true));
+            let padding_w = 100.0 - action_button_text_width(100.0, true);
+            let unnamed_w = padding_w + text_width(ctx, "Open in Files", font.clone());
             for label in ["W", "My Passport"] {
+                let full = format!("Open {label} in Files");
+                // Room for `Open in Files` and nothing else.
                 assert_eq!(
-                    open_in_files_label(ctx, Some(label), open_w, font.clone()),
-                    (
-                        "Open in Files".to_string(),
-                        Some(format!("Open {label} in Files"))
-                    )
+                    open_in_files_label(ctx, Some(label), unnamed_w + 1.0, font.clone()),
+                    ("Open in Files".to_string(), Some(full.clone()))
                 );
+                // From there on, the label never leaves a gap where the name would be.
+                let mut open_w = unnamed_w + 1.0;
+                while open_w <= padding_w + text_width(ctx, &full, font.clone()) + 1.0 {
+                    let (shown, _) = open_in_files_label(ctx, Some(label), open_w, font.clone());
+                    assert!(!shown.contains("  "), "{label:?} at {open_w}: {shown:?}");
+                    open_w += 0.5;
+                }
             }
         });
     }
