@@ -180,6 +180,12 @@ fn unescape_mount_path(raw: &str) -> String {
         .replace("\\134", "\\")
 }
 
+/// `text` without surrounding whitespace, or `None` if nothing else is left.
+fn non_blank(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
 fn query_single_volume(conn: &Connection, target_name: &str) -> Option<(VolumeInfo, bool)> {
     let object_path = udisks_block_object_path(target_name).ok()?;
 
@@ -199,8 +205,7 @@ fn query_single_volume(conn: &Connection, target_name: &str) -> Option<(VolumeIn
         "IdLabel",
     )
     .and_then(|v| String::try_from(v).ok())
-    .map(|s| s.trim().to_string())
-    .filter(|s| !s.is_empty());
+    .and_then(|s| non_blank(&s));
 
     let fs_type = dbus_get_property(
         conn,
@@ -209,8 +214,7 @@ fn query_single_volume(conn: &Connection, target_name: &str) -> Option<(VolumeIn
         "IdType",
     )
     .and_then(|v| String::try_from(v).ok())
-    .map(|s| s.trim().to_string())
-    .filter(|s| !s.is_empty());
+    .and_then(|s| non_blank(&s));
 
     let hint_ignore = dbus_get_property(
         conn,
@@ -399,6 +403,17 @@ mod tests {
         assert_eq!(
             unescape_mount_path("/media/user/My\\040Passport"),
             "/media/user/My Passport"
+        );
+    }
+
+    #[test]
+    fn non_blank_treats_whitespace_only_labels_as_missing() {
+        for blank in ["", " ", "    ", "\t\n", "\u{a0}\u{3000}"] {
+            assert_eq!(non_blank(blank), None, "{blank:?}");
+        }
+        assert_eq!(
+            non_blank("  My  Passport ").as_deref(),
+            Some("My  Passport")
         );
     }
 }
