@@ -1,7 +1,13 @@
 <!-- App icon, 48 px and larger. Render with scripts/render-icons.sh. -->
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><defs><linearGradient id="t" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2a93ec"/><stop offset="1" stop-color="#005ba6"/></linearGradient></defs>
-<rect x="32" y="32" width="448" height="448" rx="108" fill="url(#t)"/>
-<path d="M180 260v-66a76 76 0 0 1 152 0" fill="none" stroke="#fff" stroke-width="40" stroke-linecap="round"/>
-<rect x="116" y="240" width="280" height="176" rx="40" fill="#fff"/>
-<circle cx="256" cy="300" r="21" fill="#0b66b2"/><path d="M256 300v36" stroke="#0b66b2" stroke-width="20" stroke-linecap="round"/>
-<path d="M156 380h108" stroke="#a9cff3" stroke-width="16" stroke-linecap="round"/><circle cx="352" cy="380" r="12" fill="#2a93ec"/></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+<defs>
+<linearGradient id="border" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2ea4ff"/><stop offset="1" stop-color="#1c86e2"/></linearGradient>
+<linearGradient id="face" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#0f84e8"/><stop offset="1" stop-color="#004a90"/></linearGradient>
+</defs>
+<path d="M256 40C312 85 379 103 442 103V257C442 370 360 439 256 474C152 439 70 370 70 257V103C133 103 200 85 256 40Z" fill="url(#border)" stroke="url(#border)" stroke-width="20" stroke-linejoin="round"/>
+<path d="M256 82C301 118 355 132.5 406 132.5V256C406 346.5 340 402 256 430C172 402 106 346.5 106 256V132.5C157 132.5 211 118 256 82Z" fill="url(#face)"/>
+<path d="M205 266V198a51 51 0 0 1 102 0V210" fill="none" stroke="#fff" stroke-width="28" stroke-linecap="round"/>
+<rect x="174" y="238" width="164" height="116" rx="28" fill="#fff"/>
+<circle cx="256" cy="277.5" r="13.5" fill="#0b66b2"/><path d="M256 277.5V297" stroke="#0b66b2" stroke-width="12.5" stroke-linecap="round"/>
+<path d="M200 327H269" stroke="#0b66b2" stroke-width="10.5" stroke-linecap="round" opacity=".55"/><circle cx="310" cy="327" r="8" fill="#0b66b2"/>
+</svg>
