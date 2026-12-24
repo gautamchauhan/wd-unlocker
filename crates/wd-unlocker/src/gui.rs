@@ -2957,7 +2957,7 @@ impl eframe::App for WdUnlockerApp {
                         .layout(egui::Layout::left_to_right(egui::Align::Center)),
                 );
 
-                // App logo (the project's own open-padlock icon)
+                // App logo (the project's own icon)
                 let (logo_rect, _) =
                     header_ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
                 header_ui.painter().image(
@@ -4827,7 +4827,7 @@ mod tests {
         assert_eq!(icon.width, 128);
         assert_eq!(icon.height, 128);
         assert_eq!(icon.rgba.len(), 128 * 128 * 4);
-        // Outer corner outside the squircle should be transparent
+        // Outer corner outside the shield should be transparent
         assert_eq!(icon.rgba[3], 0);
         // Center pixel inside the icon should be opaque
         let center_idx = (64 * 128 + 64) * 4;

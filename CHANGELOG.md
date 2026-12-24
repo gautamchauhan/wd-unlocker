@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
-- **App icon:** a new flat icon, an open padlock whose body is a drive, replaces the closed padlock on a glossy shield. Sizes from 16 to 32 px use a simplified version. The SVG sources and `scripts/render-icons.sh` are now in the repository.
+- **App icon:** a new flat icon replaces the glossy one: a blue shield with a lighter border, around an open white padlock whose body is a drive. Sizes from 16 to 32 px use a simplified version. The SVG sources and `scripts/render-icons.sh` are now in the repository.
 - **Project name in docs and scripts:** the README, `CONTRIBUTING.md`, `RELEASING.md`, `SECURITY.md`, the issue forms, and the `install.sh` / `uninstall.sh` banners and messages now call the project **Disk Unlocker for Western Digital**, matching the app, instead of "WD Unlocker". The README no longer describes the window as a "Western Digital hardware UI", and the Applications menu entry's description now matches the About dialog ("Unlock Western Digital hardware-encrypted drives without root access"). `wd-unlocker` stays as the repository, package, command, and file name, so signed releases keep verifying against `gautamchauhan/wd-unlocker`.
 - **Password hints:** a new hint with an invisible character is now refused, in the GUI and by `set-password --hint` and `change-password --hint`, as control and text-direction characters already were. The GUI now says "Invisible or control character" instead of "Invalid character".
 
