@@ -292,8 +292,8 @@ APPS_DIR="$DATA_HOME/applications"
 DESKTOP_FILE="$APPS_DIR/wd-unlocker.desktop"
 mkdir -p "$APPS_DIR"
 
-# Desktops cut a long name off under the icon, so Name is the short one. Searching for
-# the full name finds the app through X-GNOME-FullName.
+# GNOME cuts a long name off under the icon, so Name is the short one. X-GNOME-FullName
+# lets GNOME's search still find the app by its full name.
 cat > "$DESKTOP_FILE" << 'EOF'
 [Desktop Entry]
 Name=Disk Unlocker
