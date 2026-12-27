@@ -292,9 +292,12 @@ APPS_DIR="$DATA_HOME/applications"
 DESKTOP_FILE="$APPS_DIR/wd-unlocker.desktop"
 mkdir -p "$APPS_DIR"
 
+# GNOME cuts a long name off under the icon, so Name is the short one. X-GNOME-FullName
+# lets GNOME's search still find the app by its full name.
 cat > "$DESKTOP_FILE" << 'EOF'
 [Desktop Entry]
-Name=Disk Unlocker for Western Digital
+Name=Disk Unlocker
+X-GNOME-FullName=Disk Unlocker for Western Digital
 Comment=Unlock Western Digital hardware-encrypted drives without root access
 Exec=/usr/local/bin/wd-unlocker
 Icon=wd-unlocker
@@ -316,7 +319,7 @@ echo "Installation Complete!"
 echo "======================================================"
 echo ""
 echo "You can now run Disk Unlocker for Western Digital without sudo:"
-echo "  1. GUI: Search for 'Disk Unlocker for Western Digital' in your applications menu, or run: wd-unlocker"
+echo "  1. GUI: Search for 'Disk Unlocker' in your applications menu, or run: wd-unlocker"
 echo "  2. CLI: wd-unlocker list | wd-unlocker status | wd-unlocker unlock"
 echo ""
 echo "If a WD drive is already plugged in and access is denied, unplug and reconnect it once"

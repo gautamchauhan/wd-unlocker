@@ -102,7 +102,7 @@ What `./install.sh` does:
 
 ### GUI
 
-Launch **Disk Unlocker for Western Digital** from your Applications menu, or run:
+Launch **Disk Unlocker** from your Applications menu, or run:
 
 ```bash
 wd-unlocker
