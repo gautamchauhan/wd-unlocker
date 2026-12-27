@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-26
+
 ### Changed
 - **App icon:** a new flat icon replaces the glossy one: a blue shield with a lighter border, around an open white padlock whose body is a drive. Sizes from 16 to 32 px use a simplified version. The SVG sources and `scripts/render-icons.sh` are now in the repository.
 - **Applications menu name:** the menu entry is now called **Disk Unlocker**, because GNOME cut the full name off under the icon. GNOME's search still finds the app by its full name, and the window title and About dialog still show it.
