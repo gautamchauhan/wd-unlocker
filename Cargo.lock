@@ -3385,7 +3385,7 @@ dependencies = [
 
 [[package]]
 name = "wd-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "libc",
  "serde",
@@ -3397,7 +3397,7 @@ dependencies = [
 
 [[package]]
 name = "wd-unlocker"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "eframe",
  "egui",
@@ -3412,7 +3412,7 @@ dependencies = [
 
 [[package]]
 name = "wd-unlocker-helper"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde_json",
  "wd-core",

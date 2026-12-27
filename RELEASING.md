@@ -59,6 +59,8 @@ Update release metadata:
 1. Bump `version` in `Cargo.toml` (`[workspace.package]`).
 2. Update `Cargo.lock` by running `cargo test --workspace`.
 3. Move entries under `## [Unreleased]` in `CHANGELOG.md` into `## [X.Y.Z] - YYYY-MM-DD` (Keep a Changelog format), leaving a fresh `## [Unreleased]` heading at the top.
+4. For a new minor or major version, update the supported versions in `SECURITY.md`.
+5. Update the version shown elsewhere: the placeholder in `.github/ISSUE_TEMPLATE/bug_report.yml`, and the footer in the `docs/images/` screenshots (retake them with `--screenshot`: `--preview locked-filled` with `--theme dark` and `--theme light`, and `--preview unlocked` with `--theme dark`).
 
 Run full local verification:
 
